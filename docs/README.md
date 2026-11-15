@@ -2,7 +2,8 @@
 
 ## Current system and team workflow
 
-- [Project overview, wiring and commands](../README.md)
+- [VitalWard overview, final results and quick start](../README.md)
+- [Operating reference: wiring, firmware and detailed commands](operating_reference.md)
 - [Tool catalogue: primary commands, fallbacks and shared modules](../tools/README.md)
 - [Data collection and labelling protocol](data_collection_protocol.md)
 - [USB/BLE transport and validation procedure](ble_transport.md)
