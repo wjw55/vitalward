@@ -45,6 +45,9 @@ static esp_err_t max30102_probe_address(void)
 {
     i2c_cmd_handle_t command = i2c_cmd_link_create();
 
+    if (command == NULL) {
+        return max30102_track_i2c_result(ESP_ERR_NO_MEM);
+    }
     i2c_master_start(command);
     i2c_master_write_byte(command, (MAX30102_ADDR << 1) | I2C_MASTER_WRITE, true);
     i2c_master_stop(command);

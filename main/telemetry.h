@@ -6,6 +6,7 @@
 #include "esp_err.h"
 
 esp_err_t telemetry_init(void);
+void telemetry_begin_record(int64_t posted_us);
 int telemetry_printf(const char *format, ...);
 void telemetry_ppg_sample(uint64_t sequence, int64_t timestamp_ms, uint32_t red, uint32_t ir);
 void telemetry_imu_sample(

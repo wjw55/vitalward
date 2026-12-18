@@ -143,6 +143,7 @@ static void processing_task(void *arg)
         if (wait > max_wait_us) {
             max_wait_us = wait;
         }
+        telemetry_begin_record(r.posted_us);
         switch (r.kind) {
         case PPG:
             process_ppg(r.sample.seq, r.sample.ms, r.sample.ppg.red, r.sample.ppg.ir, r.reset);
