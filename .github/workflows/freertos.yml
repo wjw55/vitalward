@@ -1,0 +1,37 @@
+name: VitalWard FreeRTOS
+on:
+  push:
+    branches: [feature/freertos-architecture]
+permissions:
+  contents: read
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: espressif/idf:v5.5.2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build for XIAO ESP32-S3
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          idf.py --version
+          idf.py -DIDF_TARGET=esp32s3 build
+          grep -E '^CONFIG_(IDF_TARGET|FREERTOS_HZ|MOTION_THRESHOLD_MG)=' sdkconfig
+          idf.py size
+          sha256sum build/ppg_logger.bin
+  host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy pandas scipy scikit-learn matplotlib pyserial -r requirements-dashboard.txt -r requirements-ble.txt
+      - run: node tools/tests/test_dashboard_canvas.cjs
+      - run: python -m unittest discover -s tools/tests -p 'test_*.py' -v
