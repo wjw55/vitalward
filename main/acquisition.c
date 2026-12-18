@@ -52,8 +52,10 @@ static void drain_ppg(acquisition_state_t *s)
     uint8_t samples = 0;
     bool skip_fifo_drain = false;
 
-    uint8_t overflow_count = 0;
-    esp_err_t overflow_result = max30102_read_overflow_count(&overflow_count);
+    // A partial reset can clear the hardware overflow flag before the last
+    // register write fails. Finish that reset before trusting any pointers.
+    uint8_t overflow_count = s->pending_overflow;
+    esp_err_t overflow_result = overflow_count ? ESP_OK : max30102_read_overflow_count(&overflow_count);
     if (overflow_result == ESP_OK) {
         if (overflow_count > 0) {
             skip_fifo_drain = true;
@@ -63,6 +65,7 @@ static void drain_ppg(acquisition_state_t *s)
             s->next_timestamp_lag_warning_us = TIMESTAMP_LAG_WARNING_STEP_US;
 
             esp_err_t reset_result = max30102_reset_fifo();
+            s->pending_overflow = reset_result == ESP_OK ? 0 : overflow_count;
             if (reset_result == ESP_OK) {
                 s->overflow_count_total += overflow_count;
                 s->overflow_recovery_count++;
@@ -143,12 +146,10 @@ static void drain_ppg(acquisition_state_t *s)
                    s->next_sample_timestamp_us,
                    s->timestamp_lag_warning_count);
 
-            while (s->next_timestamp_lag_warning_us <= lag_us) {
-                s->next_timestamp_lag_warning_us += TIMESTAMP_LAG_WARNING_STEP_US;
-            }
+            s->next_timestamp_lag_warning_us =
+                (lag_us / TIMESTAMP_LAG_WARNING_STEP_US + 1) * TIMESTAMP_LAG_WARNING_STEP_US;
         }
-        /* Observe BEFORE printing/draining samples, so UART work cannot
-         * shift this FIFO observation. Large anomalies are not corrected. */
+        // Use the time saved before warnings or data reads.
         ppg_clock_observation_t clock = ppg_clock_observe(
             s->next_sample_timestamp_us, s->last_emitted_timestamp_us, read_time_us, samples);
         s->ppg_clock_last_phase_error_us = clock.phase_error_us;
@@ -214,6 +215,15 @@ static void drain_ppg(acquisition_state_t *s)
 
 static void drain_imu(acquisition_state_t *s)
 {
+    // A failed second write leaves the ADXL in bypass with an empty FIFO.
+    if (s->imu_reset_pending) {
+        esp_err_t result = adxl345_reset_fifo();
+        s->imu_reset_pending = result != ESP_OK;
+        pipeline_status("# warning event=imu_fifo_reset_retry action=%s i2c_errors=%" PRIu32 "\n",
+                        s->imu_reset_pending ? "fifo_reset_failed" : "fifo_reset",
+                        adxl345_get_i2c_error_count());
+        return;
+    }
     uint8_t imu_entries = 0;
     esp_err_t imu_entries_result = adxl345_get_fifo_entries(&imu_entries);
     if (imu_entries_result != ESP_OK) {
@@ -228,6 +238,7 @@ static void drain_imu(acquisition_state_t *s)
         s->imu_timestamp_initialized = false;
         s->latest_imu_fifo_entries = 0;
         esp_err_t reset_result = adxl345_reset_fifo();
+        s->imu_reset_pending = reset_result != ESP_OK;
         pipeline_status("# warning event=imu_fifo_overflow count=%" PRIu32
                " sample_seq=%" PRIu64 " action=%s\n",
                s->imu_fifo_overflow_count,

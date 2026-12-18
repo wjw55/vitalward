@@ -4,6 +4,8 @@
 #include "pipeline.h"
 #include "driver/i2c.h"
 #include "esp_err.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "adxl345.h"
 #include "max30102.h"
 #include "telemetry.h"
@@ -33,6 +35,17 @@ static esp_err_t i2c_master_init(void)
     return i2c_driver_install(I2C_MASTER_PORT, config.mode, 0, 0, 0);
 }
 
+// A BLE subscriber often arrives after boot. Repeat terminal startup faults
+// from the main task while it is still the only telemetry writer.
+static void startup_fault(const char *event, esp_err_t error)
+{
+    for (;;) {
+        telemetry_printf("# warning event=%s error=%s action=acquisition_stopped\n",
+                         event, esp_err_to_name(error));
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+}
+
 void app_main(void)
 {
     esp_err_t result = telemetry_init();
@@ -41,17 +54,15 @@ void app_main(void)
     }
 
     result = i2c_master_init();
-    if (result != ESP_OK || !max30102_is_connected()) {
-        telemetry_printf("# warning event=%s error=%s action=acquisition_stopped\n",
-                         result == ESP_OK ? "ppg_not_detected" : "bus_init_failed",
-                         esp_err_to_name(result == ESP_OK ? ESP_ERR_NOT_FOUND : result));
-        return;
+    if (result != ESP_OK) {
+        startup_fault("bus_init_failed", result);
+    }
+    if (!max30102_is_connected()) {
+        startup_fault("ppg_not_detected", ESP_ERR_NOT_FOUND);
     }
     result = max30102_init();
     if (result != ESP_OK) {
-        telemetry_printf("# warning event=ppg_init_failed error=%s action=acquisition_stopped\n",
-                         esp_err_to_name(result));
-        return;
+        startup_fault("ppg_init_failed", result);
     }
 
     bool imu_enabled = adxl345_is_connected();
@@ -72,10 +83,12 @@ void app_main(void)
 
     // Transfer status-stream ownership before the first queued sample.
     if (!pipeline_start()) {
-        telemetry_printf("# warning event=pipeline_start_failed action=acquisition_stopped\n");
-        return;
+        startup_fault("pipeline_start_failed", ESP_ERR_NO_MEM);
     }
     if (!acquisition_start(imu_enabled)) {
-        pipeline_status("# warning event=acquisition_start_failed action=acquisition_stopped\n");
+        for (;;) {
+            pipeline_status("# warning event=acquisition_start_failed action=acquisition_stopped\n");
+            vTaskDelay(pdMS_TO_TICKS(5000));
+        }
     }
 }

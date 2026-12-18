@@ -18,6 +18,7 @@ typedef struct {
     uint32_t ppg_clock_rejected_observations;
     int64_t last_ppg_clock_warning_us;
     uint8_t latest_fifo_available;
+    uint8_t pending_overflow;
     bool timestamp_initialized;
     int64_t acquisition_start_time_us;
     int64_t next_sample_timestamp_us;
@@ -34,6 +35,7 @@ typedef struct {
     uint32_t imu_clock_adjustment_count;
     int64_t imu_clock_adjustment_total_us;
     uint8_t latest_imu_fifo_entries;
+    bool imu_reset_pending;
     bool imu_timestamp_initialized;
     int64_t next_imu_sample_timestamp_us;
     int64_t last_emitted_imu_timestamp_us;

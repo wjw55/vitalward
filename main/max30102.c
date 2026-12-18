@@ -115,11 +115,15 @@ static esp_err_t max30102_verify_part_id(void)
 
 esp_err_t max30102_reset_fifo(void)
 {
-    ESP_RETURN_ON_ERROR(max30102_write_register(MAX30102_REG_FIFO_WR_PTR, 0x00), TAG, "Clear FIFO write pointer failed");
-    ESP_RETURN_ON_ERROR(max30102_write_register(MAX30102_REG_OVF_COUNTER, 0x00), TAG, "Clear FIFO overflow counter failed");
-    ESP_RETURN_ON_ERROR(max30102_write_register(MAX30102_REG_FIFO_RD_PTR, 0x00), TAG, "Clear FIFO read pointer failed");
-
-    return ESP_OK;
+    // Runtime recovery reports errors through the acquisition pipeline.
+    esp_err_t result = max30102_write_register(MAX30102_REG_FIFO_WR_PTR, 0);
+    if (result == ESP_OK) {
+        result = max30102_write_register(MAX30102_REG_OVF_COUNTER, 0);
+    }
+    if (result == ESP_OK) {
+        result = max30102_write_register(MAX30102_REG_FIFO_RD_PTR, 0);
+    }
+    return result;
 }
 
 esp_err_t max30102_init(void)

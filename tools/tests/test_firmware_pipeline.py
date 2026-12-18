@@ -71,6 +71,16 @@ class FirmwareTests(unittest.TestCase):
         self.assertEqual(dict(events)["stats"]["i2c_errors"], 3)
         self.assertEqual(dict(events)["imu_stats"]["fifo_overflows"], 1)
 
+    def test_partial_resets_are_retried_before_draining(self):
+        ppg, imu, events = self.replay("retry")
+        self.assertEqual(ppg[3][:2], (3, 1050))
+        self.assertEqual(imu[2][:2], (2, 1040))
+        warnings = [v["event"] for k, v in events if k == "warning"]
+        self.assertIn("fifo_overflow_recovery_failed", warnings)
+        self.assertIn("imu_fifo_reset_retry", warnings)
+        self.assertEqual(dict(events)["stats"]["overflow_recoveries"], 1)
+        self.assertEqual(dict(events)["imu_stats"]["fifo_overflows"], 1)
+
     def test_no_imu(self):
         ppg, imu, events = self.replay("missing")
         self.assertEqual(len(ppg), 512)
