@@ -2,6 +2,9 @@
 
 ## Current system and team workflow
 
+- [FreeRTOS baseline and design](rtos_design.md)
+- [FreeRTOS developer guide](rtos_architecture.md)
+- [FreeRTOS validation and review](rtos_validation.md)
 - [VitalWard overview, final results and quick start](../README.md)
 - [Operating reference: wiring, firmware and detailed commands](operating_reference.md)
 - [Tool catalogue: primary commands, fallbacks and shared modules](../tools/README.md)
