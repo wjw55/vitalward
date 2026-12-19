@@ -76,7 +76,10 @@ bool adxl345_is_connected(void)
 
 esp_err_t adxl345_reset_fifo(void)
 {
-    ESP_RETURN_ON_ERROR(write_register(ADXL345_REG_FIFO_CTL, ADXL345_FIFO_BYPASS), TAG, "FIFO bypass failed");
+    esp_err_t result = write_register(ADXL345_REG_FIFO_CTL, ADXL345_FIFO_BYPASS);
+    if (result != ESP_OK) {
+        return result;
+    }
     return write_register(ADXL345_REG_FIFO_CTL, ADXL345_FIFO_STREAM);
 }
 

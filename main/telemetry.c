@@ -9,6 +9,7 @@
 
 #include "esp_check.h"
 #include "esp_mac.h"
+#include "esp_timer.h"
 #include "driver/usb_serial_jtag.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -29,14 +30,17 @@
 
 #define TELEMETRY_STATUS_STREAM_BYTES 16384
 #define TELEMETRY_SAMPLE_QUEUE_LENGTH 256
-#define TELEMETRY_LINE_BYTES 384
+#define TELEMETRY_LINE_BYTES 640
 #define TELEMETRY_USB_TX_BUFFER_BYTES 8192
 #define TELEMETRY_USB_RX_BUFFER_BYTES 256
 #define TELEMETRY_PREFERRED_MTU 247
 #define TELEMETRY_MAX_NOTIFY_BYTES (TELEMETRY_PREFERRED_MTU - 3)
 #define TELEMETRY_TX_DELAY_SMALL_MTU_MS 7
 #define TELEMETRY_TX_DELAY_LARGE_MTU_MS 30
-#define TELEMETRY_STATUS_AFTER_RAW_PACKETS 6
+// At 30 ms per packet and four raw packets per status opportunity,
+// 8 PPG samples need 381 bits plus ATT overhead. Allow margin for gaps.
+#define TELEMETRY_SLOW_PACING_MIN_MTU 64
+#define TELEMETRY_STATUS_AFTER_RAW_PACKETS 4
 #define TELEMETRY_DEVICE_NAME_BYTES 24
 
 #define BLE_FRAME_STATUS 0x80
@@ -91,8 +95,8 @@ static uint16_t telemetry_tx_handle;
 static uint16_t telemetry_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t telemetry_mtu = BLE_ATT_MTU_DFLT;
 static uint8_t telemetry_addr_type;
-static volatile bool telemetry_connected;
-static volatile bool telemetry_subscribed;
+static bool telemetry_connected;
+static bool telemetry_subscribed;
 static portMUX_TYPE telemetry_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t telemetry_dropped_records;
 static uint32_t telemetry_notifications;
@@ -101,15 +105,27 @@ static uint32_t telemetry_connect_events;
 static int telemetry_last_connect_status;
 static char telemetry_device_name[TELEMETRY_DEVICE_NAME_BYTES];
 static bool telemetry_usb_driver_ready;
+// Only startup, then processing, writes records. GAP can invalidate a session
+// during a write. TX waits for that writer to leave before purging old data.
+static uint32_t session;
+static uint32_t flushed_session;
+static bool writing;
+static int64_t subscribed_us;
+static int64_t record_us;
+static uint32_t usb_drops;
+static uint32_t format_errors;
+static uint32_t tx_stack_free;
+static uint32_t pacing_errors;
+static uint32_t session_flushes;
 
 static void telemetry_advertise(void);
 
 static void usb_write_nonblocking(const char *data, size_t length)
 {
-    if (!telemetry_usb_driver_ready || length == 0) {
-        return;
+    if (!telemetry_usb_driver_ready ||
+        usb_serial_jtag_write_bytes(data, length, 0) != (int)length) {
+        usb_drops++;
     }
-    (void)usb_serial_jtag_write_bytes(data, length, 0);
 }
 
 static void put_u16_le(uint8_t *destination, uint16_t value)
@@ -389,6 +405,7 @@ static int telemetry_gap_event(struct ble_gap_event *event, void *arg)
 
     case BLE_GAP_EVENT_DISCONNECT:
         portENTER_CRITICAL(&telemetry_lock);
+        session++;
         telemetry_connected = false;
         telemetry_subscribed = false;
         telemetry_conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -400,7 +417,13 @@ static int telemetry_gap_event(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_SUBSCRIBE:
         if (event->subscribe.attr_handle == telemetry_tx_handle) {
             portENTER_CRITICAL(&telemetry_lock);
-            telemetry_subscribed = event->subscribe.cur_notify != 0;
+            bool enabled = event->subscribe.cur_notify != 0;
+            if (enabled && !telemetry_subscribed) {
+                subscribed_us = esp_timer_get_time();
+            } else if (!enabled && telemetry_subscribed) {
+                session++;
+            }
+            telemetry_subscribed = enabled;
             portEXIT_CRITICAL(&telemetry_lock);
         }
         return 0;
@@ -455,6 +478,7 @@ static void telemetry_on_reset(int reason)
 {
     (void)reason;
     portENTER_CRITICAL(&telemetry_lock);
+    session++;
     telemetry_connected = false;
     telemetry_subscribed = false;
     telemetry_conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -496,6 +520,11 @@ static void discard_queued_telemetry(void)
     }
 }
 
+static void wake_sender(void *task)
+{
+    xTaskNotifyGive((TaskHandle_t)task);
+}
+
 static void telemetry_tx_task(void *parameter)
 {
     (void)parameter;
@@ -504,38 +533,82 @@ static void telemetry_tx_task(void *parameter)
     imu_sample_t held_imu = {0};
     bool held_ppg_valid = false;
     bool held_imu_valid = false;
-    bool previously_subscribed = false;
+    // 7 ms truncates to zero at 100 Hz. A one-shot timer provides pacing
+    // without a spin loop or raising the tick rate for the whole firmware.
+    esp_timer_handle_t pacer = NULL;
+    const esp_timer_create_args_t args = {
+        .callback = wake_sender,
+        .arg = xTaskGetCurrentTaskHandle(),
+        .name = "ble_pace",
+    };
+    if (esp_timer_create(&args, &pacer) != ESP_OK) {
+        pacer = NULL;
+    }
+    int64_t next_stack_check = 0;
     bool prefer_ppg = true;
     unsigned raw_packets_since_status = 0;
     uint16_t status_fragment_sequence = 0;
 
     while (true) {
-        bool subscribed;
-        uint16_t conn_handle;
-        uint16_t mtu;
+        int64_t now = esp_timer_get_time();
+        if (now >= next_stack_check) {
+            uint32_t free_stack = uxTaskGetStackHighWaterMark(NULL);
+            portENTER_CRITICAL(&telemetry_lock);
+            tx_stack_free = free_stack;
+            portEXIT_CRITICAL(&telemetry_lock);
+            next_stack_check = now + 5000000;
+        }
         portENTER_CRITICAL(&telemetry_lock);
-        subscribed = telemetry_connected && telemetry_subscribed;
-        conn_handle = telemetry_conn_handle;
-        mtu = telemetry_mtu;
+        uint32_t epoch = session;
+        bool flush = epoch != flushed_session;
+        bool busy = writing;
+        bool subscribed = telemetry_connected && telemetry_subscribed;
+        uint16_t mtu = telemetry_mtu;
         portEXIT_CRITICAL(&telemetry_lock);
 
-        if (!subscribed) {
+        if (flush) {
+            if (busy) {
+                vTaskDelay(1);
+                continue;
+            }
+            // New writers are gated until the reader completes the purge.
+            discard_queued_telemetry();
             pending.length = 0;
             held_ppg_valid = false;
             held_imu_valid = false;
             status_fragment_sequence = 0;
-            if (previously_subscribed) {
-                discard_queued_telemetry();
-            }
-            previously_subscribed = false;
-            vTaskDelay(pdMS_TO_TICKS(20));
+            raw_packets_since_status = 0;
+            portENTER_CRITICAL(&telemetry_lock);
+            flushed_session = epoch;
+            session_flushes++;
+            portEXIT_CRITICAL(&telemetry_lock);
             continue;
         }
-        previously_subscribed = true;
-        vTaskDelay(pdMS_TO_TICKS(
-            mtu > BLE_ATT_MTU_DFLT
-                ? TELEMETRY_TX_DELAY_LARGE_MTU_MS
-                : TELEMETRY_TX_DELAY_SMALL_MTU_MS));
+        if (!subscribed) {
+            TickType_t idle = pdMS_TO_TICKS(20);
+            vTaskDelay(idle ? idle : 1);
+            continue;
+        }
+        unsigned delay_ms = mtu >= TELEMETRY_SLOW_PACING_MIN_MTU
+            ? TELEMETRY_TX_DELAY_LARGE_MTU_MS : TELEMETRY_TX_DELAY_SMALL_MTU_MS;
+        if (pacer && esp_timer_start_once(pacer, delay_ms * 1000U) == ESP_OK) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        } else {
+            portENTER_CRITICAL(&telemetry_lock);
+            pacing_errors++;
+            portEXIT_CRITICAL(&telemetry_lock);
+            TickType_t ticks = pdMS_TO_TICKS(delay_ms);
+            vTaskDelay(ticks ? ticks : 1);
+        }
+
+        portENTER_CRITICAL(&telemetry_lock);
+        bool active = session == epoch && telemetry_connected && telemetry_subscribed;
+        uint16_t conn_handle = telemetry_conn_handle;
+        mtu = telemetry_mtu;
+        portEXIT_CRITICAL(&telemetry_lock);
+        if (!active) {
+            continue;
+        }
 
         size_t payload_limit = mtu > 3 ? (size_t)(mtu - 3) : 20;
         if (payload_limit > sizeof(pending.bytes)) {
@@ -578,10 +651,25 @@ static void telemetry_tx_task(void *parameter)
                     payload_limit, &status_fragment_sequence, &pending);
             }
         }
-        if (pending.length == 0 || pending.length > payload_limit) {
+        if (pending.length == 0) {
+            continue;
+        }
+        if (pending.length > payload_limit) {
+            // A smaller payload must never wedge the retry slot.
+            portENTER_CRITICAL(&telemetry_lock);
+            telemetry_notify_errors++;
+            telemetry_dropped_records++;
+            portEXIT_CRITICAL(&telemetry_lock);
+            pending.length = 0;
             continue;
         }
 
+        portENTER_CRITICAL(&telemetry_lock);
+        active = session == epoch && telemetry_connected && telemetry_subscribed;
+        portEXIT_CRITICAL(&telemetry_lock);
+        if (!active) {
+            continue;
+        }
         struct os_mbuf *buffer = ble_hs_mbuf_from_flat(pending.bytes, pending.length);
         int result = buffer == NULL
             ? BLE_HS_ENOMEM
@@ -598,19 +686,31 @@ static void telemetry_tx_task(void *parameter)
     }
 }
 
-static bool telemetry_is_subscribed(void)
+void telemetry_begin_record(int64_t posted_us)
 {
-    bool subscribed;
-    portENTER_CRITICAL(&telemetry_lock);
-    subscribed = telemetry_connected && telemetry_subscribed;
-    portEXIT_CRITICAL(&telemetry_lock);
-    return subscribed;
+    record_us = posted_us;
 }
 
-static void count_dropped_record(void)
+static bool begin_ble_write(void)
 {
     portENTER_CRITICAL(&telemetry_lock);
-    telemetry_dropped_records++;
+    bool accept = telemetry_connected && telemetry_subscribed;
+    if (accept && (session != flushed_session || (record_us && record_us < subscribed_us))) {
+        telemetry_dropped_records++;
+        accept = false;
+    }
+    writing = accept;
+    portEXIT_CRITICAL(&telemetry_lock);
+    return accept;
+}
+
+static void end_ble_write(bool success)
+{
+    portENTER_CRITICAL(&telemetry_lock);
+    if (!success) {
+        telemetry_dropped_records++;
+    }
+    writing = false;
     portEXIT_CRITICAL(&telemetry_lock);
 }
 
@@ -631,6 +731,18 @@ esp_err_t telemetry_init(void)
     telemetry_ppg_queue = xQueueCreate(TELEMETRY_SAMPLE_QUEUE_LENGTH, sizeof(ppg_sample_t));
     telemetry_imu_queue = xQueueCreate(TELEMETRY_SAMPLE_QUEUE_LENGTH, sizeof(imu_sample_t));
     if (telemetry_status_stream == NULL || telemetry_ppg_queue == NULL || telemetry_imu_queue == NULL) {
+        if (telemetry_status_stream) {
+            vStreamBufferDelete(telemetry_status_stream);
+            telemetry_status_stream = NULL;
+        }
+        if (telemetry_ppg_queue) {
+            vQueueDelete(telemetry_ppg_queue);
+            telemetry_ppg_queue = NULL;
+        }
+        if (telemetry_imu_queue) {
+            vQueueDelete(telemetry_imu_queue);
+            telemetry_imu_queue = NULL;
+        }
         return ESP_ERR_NO_MEM;
     }
 
@@ -668,7 +780,6 @@ esp_err_t telemetry_init(void)
 
     ble_hs_cfg.reset_cb = telemetry_on_reset;
     ble_hs_cfg.sync_cb = telemetry_on_sync;
-    nimble_port_freertos_init(telemetry_host_task);
     if (xTaskCreatePinnedToCore(
             telemetry_tx_task,
             "ble_telemetry",
@@ -679,6 +790,7 @@ esp_err_t telemetry_init(void)
             1) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
+    nimble_port_freertos_init(telemetry_host_task);
     return ESP_OK;
 }
 
@@ -689,22 +801,18 @@ int telemetry_printf(const char *format, ...)
     va_start(arguments, format);
     int required = vsnprintf(line, sizeof(line), format, arguments);
     va_end(arguments);
-    if (required < 0) {
+    if (required <= 0 || (size_t)required >= sizeof(line)) {
+        format_errors++;
         return required;
     }
 
     size_t length = (size_t)required;
-    if (length >= sizeof(line)) {
-        length = sizeof(line) - 1;
-    }
     usb_write_nonblocking(line, length);
 
-    if (telemetry_is_subscribed()) {
+    if (begin_ble_write()) {
         size_t available = xStreamBufferSpacesAvailable(telemetry_status_stream);
-        if (available < length ||
-            xStreamBufferSend(telemetry_status_stream, line, length, 0) != length) {
-            count_dropped_record();
-        }
+        end_ble_write(available >= length &&
+                      xStreamBufferSend(telemetry_status_stream, line, length, 0) == length);
     }
     return required;
 }
@@ -723,7 +831,7 @@ void telemetry_ppg_sample(uint64_t sequence, int64_t timestamp_ms, uint32_t red,
     if (length > 0) {
         usb_write_nonblocking(line, (size_t)length);
     }
-    if (!telemetry_is_subscribed()) {
+    if (!begin_ble_write()) {
         return;
     }
     ppg_sample_t sample = {
@@ -732,9 +840,7 @@ void telemetry_ppg_sample(uint64_t sequence, int64_t timestamp_ms, uint32_t red,
         .red = red,
         .ir = ir,
     };
-    if (xQueueSend(telemetry_ppg_queue, &sample, 0) != pdTRUE) {
-        count_dropped_record();
-    }
+    end_ble_write(xQueueSend(telemetry_ppg_queue, &sample, 0) == pdTRUE);
 }
 
 void telemetry_imu_sample(
@@ -757,7 +863,7 @@ void telemetry_imu_sample(
     if (length > 0) {
         usb_write_nonblocking(line, (size_t)length);
     }
-    if (!telemetry_is_subscribed()) {
+    if (!begin_ble_write()) {
         return;
     }
     imu_sample_t sample = {
@@ -767,9 +873,7 @@ void telemetry_imu_sample(
         .y = y,
         .z = z,
     };
-    if (xQueueSend(telemetry_imu_queue, &sample, 0) != pdTRUE) {
-        count_dropped_record();
-    }
+    end_ble_write(xQueueSend(telemetry_imu_queue, &sample, 0) == pdTRUE);
 }
 
 void telemetry_print_ble_stats(void)
@@ -791,10 +895,13 @@ void telemetry_print_ble_stats(void)
     notify_errors = telemetry_notify_errors;
     connect_events = telemetry_connect_events;
     last_connect_status = telemetry_last_connect_status;
+    uint32_t stack = tx_stack_free;
+    uint32_t timer_errors = pacing_errors;
+    uint32_t flushes = session_flushes;
     portEXIT_CRITICAL(&telemetry_lock);
-    size_t queued_status = xStreamBufferBytesAvailable(telemetry_status_stream);
-    size_t queued_ppg = uxQueueMessagesWaiting(telemetry_ppg_queue);
-    size_t queued_imu = uxQueueMessagesWaiting(telemetry_imu_queue);
+    size_t queued_status = telemetry_status_stream ? xStreamBufferBytesAvailable(telemetry_status_stream) : 0;
+    size_t queued_ppg = telemetry_ppg_queue ? uxQueueMessagesWaiting(telemetry_ppg_queue) : 0;
+    size_t queued_imu = telemetry_imu_queue ? uxQueueMessagesWaiting(telemetry_imu_queue) : 0;
     telemetry_printf(
         "# ble_stats connected=%s subscribed=%s mtu=%u queued_bytes=%u "
         "queued_ppg=%u queued_imu=%u dropped_records=%" PRIu32
@@ -811,4 +918,9 @@ void telemetry_print_ble_stats(void)
         notify_errors,
         connect_events,
         last_connect_status);
+    telemetry_printf("# transport_stats usb_ready=%u usb_drops=%" PRIu32
+                     " format_errors=%" PRIu32 " ble_stack=%" PRIu32
+                     " pacing_errors=%" PRIu32 " session_flushes=%" PRIu32 "\n",
+                     (unsigned)telemetry_usb_driver_ready, usb_drops, format_errors,
+                     stack, timer_errors, flushes);
 }

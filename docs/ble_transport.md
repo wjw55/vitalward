@@ -11,13 +11,17 @@ BLE is an optional transport for the XIAO ESP32-S3 logger. It does not change se
 - Notify characteristic UUID: `9f5c0002-6f5a-4b7d-9a21-3d4e5f607182`.
 - Preferred ATT MTU: 247 bytes, while the compact protocol also supports the default 23-byte MTU used by Windows on the development laptop.
 - PPG and IMU notifications contain up to 15 losslessly packed samples when the negotiated MTU allows it. Every packet carries its own starting sequence and timestamp, so a missing notification creates an explicit sequence gap without corrupting later samples. All raw values, sequence numbers and millisecond timestamps are reconstructed before the existing PC parsers run.
-- Separate non-blocking PPG, IMU and status queues decouple acquisition from BLE transmission. The sender runs at low priority on the second ESP32-S3 core, batches queued samples and adapts its payload to the negotiated MTU. A temporarily failed notification is retried without blocking acquisition or silently losing its payload.
+- A bounded message buffer separates acquisition from processing. The processing worker feeds separate non-blocking PPG and IMU queues and a single-writer status stream. The sender runs at low priority on the second ESP32-S3 core, batches queued samples and adapts its payload to the negotiated MTU. A temporarily failed notification is retried without blocking acquisition or silently losing its payload.
 - Data is queued only while notifications are subscribed. Disconnecting discards stale queued data and restarts advertising.
-- USB serial uses a buffered, zero-wait writer. An attached but unread USB port—or a power-only USB source—can therefore never block sensor acquisition. BLE and USB carry the same records when both clients are actively draining data; if USB is not being read, excess USB bytes are discarded without affecting BLE or the sensors.
+- USB serial uses a buffered, zero-wait writer. The processing task checks write results and counts unsuccessful records in `# transport_stats`. Acquisition never waits for USB output. BLE and USB carry the same records when both clients are actively draining data; if USB is not being read, excess USB bytes are discarded without affecting BLE or the sensors.
 - Status notifications use sequenced UTF-8 fragments. The PC decoder discards an incomplete status line if a fragment is lost, combines intact fragments and converts compact sample packets back to the original newline-delimited PPG and IMU rows. The decoder also accepts the earlier stateful compact and unframed-text BLE firmware for compatibility.
 - `# ble_stats` is emitted approximately every five seconds together with the existing sensor statistics.
 
 `sdkconfig.defaults` contains the tracked BLE-only NimBLE configuration. Classic Bluetooth, pairing, bonding, central mode, and observer mode are disabled.
+
+## V2 reliability notes
+
+The [developer guide](rtos_architecture.md) describes the session guard, pacing and queue policy. V2 adds `# rtos_stats` and `# transport_stats` without changing the original `# ble_stats` fields. A successful USB write or BLE enqueue only establishes acceptance at that boundary. Compare raw rows at the receiver. A stalled processing worker can lose records on both links. Collect full status lines to retain the new counters.
 
 ## PC setup
 
