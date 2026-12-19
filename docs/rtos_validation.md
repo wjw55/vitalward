@@ -1,10 +1,25 @@
 # FreeRTOS validation and engineering review
 
-18 December 2026 · ESP32-S3 · feature/freertos-architecture
+19 December 2026 · ESP32-S3 · feature/freertos-architecture
 
 ## Decision
 
-Software verification covers the GitHub baseline and feature branch. Keep this branch separate until a paired board test confirms timing, memory margin, link behaviour and recovery. No board was connected or flashed. No local Windows checkout, ignored sdkconfig, participant data or local rtos-trial ref was available. This review cannot establish equivalence to such local changes.
+The V2 bench results support merging for the tested personal-project workload once a clean feature build confirms the tracked configuration. The original CI review had no board access. The subsequent Windows bench runs below cover the feature worktree at 68fa951 with local configuration changes. The summaries do not identify the flashed binary by hash or include a paired main run.
+
+## Windows bench results, 19 December 2026
+
+XIAO ESP32-S3, MAX30102 and ADXL345. Results come from operator-supplied host reports. Keep NimBLE logging at WARNING for new builds. Check existing sdkconfig explicitly because previously generated settings can persist. The feature CI build checks the resolved setting.
+
+| Trial | Observed result |
+|---|---|
+| MTU 23 logging comparison | The earlier 90 s run recorded 326 additional BLE queue drops. After reducing logging, 18,135 overlapping rows matched and there were no sequence gaps. Mean notification throughput rose from 116.43 to 132.71/s. |
+| 30 min USB and BLE, MTU 23 | 179,421 PPG and 182,947 IMU records matched at 99.68 and 101.64 Hz respectively. Zero sequence gaps on either link. 360 RTOS reports per link. Maximum reported poll gap 10.733 ms and message wait 569 µs. Minimum free stack in bytes was 4,200 acquisition, 3,080 processing and 2,120 BLE. Minimum free heap was 192,844 bytes. |
+| Orderly BLE reconnection | Six sessions, five reconnections and six flushes. All 18,123 BLE records matched USB. Continuous USB acquisition over 211.48 s. |
+| USB reader paused 30 s with port open | BLE delivered 7,974 PPG and 8,133 IMU rows without discontinuities in 80 s. USB missed 2,622 PPG and 2,676 IMU rows. Failed USB writes rose from 97,475 to 102,850 and stayed flat during recovery. After a 10 s drain window all 4,028 USB rows matched BLE in the 20 s recovery window. |
+
+Failed writes count incomplete or rejected writes, including diagnostics. Sensor gaps count missing records. The reports cannot attribute the 77-count difference to specific lines. USB loss during a stalled reader is intentional. Data collection requiring complete records should reject gaps.
+
+The remaining procedures below are follow-up coverage. Abrupt radio loss, forced processing stalls, sensor fault injection and multi-hour endurance remain unverified. These results establish transport behaviour only and make no claim about physiological accuracy.
 
 ## Reproducible evidence
 
@@ -68,7 +83,7 @@ The fixture uses a 48-byte sample including host length overhead. Its worker is 
 | Medium | One failed device can still delay its bus peer | Keep bounded driver waits. Test stacked timeouts. No bus recovery, hot-plug support or hard real-time bound was added |
 | Low | Older Actions runtimes reported Node deprecation | Upgraded checkout and setup-python to v6. Validate dependencies again on future runs |
 
-No unresolved critical defect was identified in this review. Link, scheduling and memory risks remain unqualified. The existing NVS initialization can erase NVS on incompatible or exhausted pages. Review device provisioning and backups before authorizing any hardware deployment.
+No unresolved critical defect was identified in this review. The original software review left link, scheduling and memory risks for bench testing. The existing NVS initialization can erase NVS on incompatible or exhausted pages. Review device provisioning and backups before authorizing any hardware deployment.
 
 ## Board validation still required
 
@@ -87,14 +102,11 @@ Use the same XIAO, power source, wiring, host, sensor configuration and negotiat
 
 Calculate effective delivered rate as (received rows − 1) divided by elapsed seconds, using sensor time and host time separately. Count missing sequences as the sum of positive jumps minus one per jump, splitting sessions at resets. Check duplicates and reversals separately. Compute completeness from rows divided by expected sequence span and compare counts to wall time. Continuous sequences alone miss hardware loss. Report p50, p95, p99 and maximum timing gaps from actual per-event traces. Lifetime maxima cannot recover those percentiles.
 
-Use the [existing BLE acceptance criteria](ble_transport.md) for healthy active links. Target approximately 100 Hz per stream, at least 99.5% completeness, identical overlapping rows, zero FIFO, I²C and BLE queue loss. Also require zero new input drops and no active USB write losses. For injected faults expect specifically attributable losses and successful recovery. Compare the paired runs directly. The [historical corrected five-minute bench](ppg_timestamp_tracking.md) reported zero sequence gaps, clock rejections, overflows and I²C errors, and 11 ms maximum PPG interval. That older measurement is a reference only. V2 hardware rate, CPU use, jitter, stack minima and power are unmeasured.
+Use the [existing BLE acceptance criteria](ble_transport.md) for healthy active links. Target approximately 100 Hz per stream, at least 99.5% completeness, identical overlapping rows, zero FIFO, I²C and BLE queue loss. Also require zero new input drops and no active USB write losses. For injected faults expect specifically attributable losses and successful recovery. Compare the paired runs directly. The [historical corrected five-minute bench](ppg_timestamp_tracking.md) reported zero sequence gaps, clock rejections, overflows and I²C errors, and 11 ms maximum PPG interval. That older measurement is a reference only. CPU use, jitter distributions and power remain unmeasured.
 
-**Validation questions**
+**Learning points**
 
-- If sequences are contiguous but effective rate drops and overflow_recoveries increases, how did the loss escape sequence checks?
-- Why can the USB drop count rise in a successful BLE-only test?
-
-**Review questions**
-
-- Which failed reset write could make the next overflow counter read appear healthy?
-- How would you use two simultaneous captures to distinguish stale BLE data from a slow processing worker?
+- A FIFO can lose samples before sequence IDs are assigned. Check effective rate and overflow counters alongside continuity.
+- A stalled USB reader can cause nonblocking writes to fail while BLE continues delivering samples.
+- A partial MAX reset can clear the overflow counter before later pointer writes fail. Keep recovery pending until the full reset succeeds.
+- Compare the first BLE sequence against concurrent USB after reconnect. Old BLE rows while USB stays current suggest replay. Delays on both links warrant checking processing wait and input drops.

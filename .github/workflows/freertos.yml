@@ -20,6 +20,7 @@ jobs:
           idf.py --version
           idf.py -DIDF_TARGET=esp32s3 build
           grep -E '^CONFIG_(IDF_TARGET|FREERTOS_HZ|MOTION_THRESHOLD_MG)=' sdkconfig
+          grep -Fx 'CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y' sdkconfig
           idf.py size
           sha256sum build/ppg_logger.bin
   host:
