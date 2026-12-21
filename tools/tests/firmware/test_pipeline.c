@@ -17,6 +17,8 @@ static jmp_buf produced, consumed;
 static int64_t now = 1000000;
 static unsigned step, limit;
 static bool stall, faults, retry, fail_task, fail_buffer;
+static bool ppg_read_fail, ppg_read_retry, imu_read_fail, imu_read_retry;
+static bool ppg_read_failed_once, imu_read_failed_once;
 static unsigned char fifo[8192];
 static size_t used;
 static unsigned ppg_reads, imu_reads, resets, imu_resets, errors;
@@ -117,6 +119,14 @@ esp_err_t max30102_get_available_samples(uint8_t *n)
 esp_err_t max30102_read_fifo_sample(uint32_t *red, uint32_t *ir)
 {
     if (faults && step == 5) { errors++; return -1; }
+    // Model only the acquisition policy: a failed read returns an error and
+    // the fixture does not claim what hardware consumed. The next successful
+    // read is the next scripted value, not a re-read of the failed sample.
+    if ((ppg_read_fail || ppg_read_retry) && step == 5 && !ppg_read_failed_once) {
+        ppg_read_failed_once = true;
+        errors++;
+        return -1;
+    }
     *red = 70000 + ppg_reads++;
     *ir = 100000;
     return ESP_OK;
@@ -124,7 +134,7 @@ esp_err_t max30102_read_fifo_sample(uint32_t *red, uint32_t *ir)
 esp_err_t max30102_reset_fifo(void)
 {
     resets++;
-    if (retry && resets == 1) { errors++; return -1; }
+    if ((retry || ppg_read_retry) && resets == 1) { errors++; return -1; }
     return ESP_OK;
 }
 uint32_t max30102_get_i2c_error_count(void) { return errors; }
@@ -135,6 +145,10 @@ esp_err_t adxl345_get_fifo_entries(uint8_t *n)
 }
 esp_err_t adxl345_read_fifo_sample(int16_t *x, int16_t *y, int16_t *z)
 {
+    if ((imu_read_fail || imu_read_retry) && step == 5 && !imu_read_failed_once) {
+        imu_read_failed_once = true;
+        return -1;
+    }
     imu_reads++;
     *x = -1; *y = 2; *z = 256;
     return ESP_OK;
@@ -142,7 +156,7 @@ esp_err_t adxl345_read_fifo_sample(int16_t *x, int16_t *y, int16_t *z)
 esp_err_t adxl345_reset_fifo(void)
 {
     imu_resets++;
-    return retry && imu_resets == 1 ? -1 : ESP_OK;
+    return (retry || imu_read_retry) && imu_resets == 1 ? -1 : ESP_OK;
 }
 uint32_t adxl345_get_i2c_error_count(void) { return 0; }
 
@@ -175,9 +189,13 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     bool imu = strcmp(argv[1], "missing") != 0;
-    stall = strcmp(argv[1], "pressure") == 0;
+    stall = strcmp(argv[1], "pressure") == 0 || strcmp(argv[1], "read_pressure") == 0;
     retry = strcmp(argv[1], "retry") == 0;
     faults = retry || strcmp(argv[1], "faults") == 0;
+    ppg_read_fail = strcmp(argv[1], "read_fail") == 0;
+    ppg_read_retry = strcmp(argv[1], "read_retry") == 0;
+    imu_read_fail = strcmp(argv[1], "imu_read_fail") == 0 || strcmp(argv[1], "read_pressure") == 0;
+    imu_read_retry = strcmp(argv[1], "imu_read_retry") == 0;
     fail_buffer = true;
     assert(!pipeline_start());
     fail_buffer = false;
@@ -189,9 +207,25 @@ int main(int argc, char **argv)
     if (setjmp(produced) == 0) {
         producer(context);
     }
-    assert(ppg_reads == limit + 2 - (faults ? 4 : 0) - retry);
-    assert(imu_reads == (imu ? limit - (faults ? 1 : 0) - retry : 0));
-    assert(resets == (unsigned)faults + retry && imu_resets == resets);
+    // Read-failure scenarios: the failed attempt is not a successful read,
+    // and a pending-reset retry poll drains nothing. Sequence numbers
+    // advance only on successful reads, so no lost-sample count is implied.
+    assert(ppg_reads == limit + 2 - (faults ? 4 : 0) - retry
+                        - (ppg_read_fail ? 1 : 0)
+                        - (ppg_read_retry ? 2 : 0));
+    assert(imu_reads == (imu ? limit - (faults ? 1 : 0) - retry
+                             - (imu_read_fail ? 1 : 0)
+                             - (imu_read_retry ? 2 : 0) : 0));
+    if (ppg_read_fail || ppg_read_retry) {
+        assert(resets == (ppg_read_retry ? 2u : 1u));
+    } else {
+        assert(resets == (unsigned)faults + retry);
+    }
+    if (imu_read_fail || imu_read_retry) {
+        assert(imu_resets == (imu_read_retry ? 2u : 1u));
+    } else {
+        assert(imu_resets == resets);
+    }
     assert(stall ? (ppg_sent < ppg_reads && imu_sent < imu_reads)
                  : (ppg_sent == ppg_reads && imu_sent == imu_reads));
     return 0;

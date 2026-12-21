@@ -81,6 +81,58 @@ class FirmwareTests(unittest.TestCase):
         self.assertEqual(dict(events)["stats"]["overflow_recoveries"], 1)
         self.assertEqual(dict(events)["imu_stats"]["fifo_overflows"], 1)
 
+    def _warning_events(self, events):
+        return [v["event"] for k, v in events if k == "warning"]
+
+    def _resync_events(self, events):
+        return [v for k, v in events if k == "timestamp_sync" and v.get("event") == "resync_after_overflow"]
+
+    def test_ppg_read_failure_resets_and_recovers(self):
+        ppg, imu, events = self.replay("read_fail")
+        # Only successful reads advance the sequence; no lost-sample count is
+        # fabricated, so emitted PPG sequence numbers stay consecutive.
+        self.assertEqual([r[0] for r in ppg], list(range(len(ppg))))
+        self.assertEqual(len(ppg), 511)
+        self.assertEqual([r[0] for r in imu], list(range(len(imu))))
+        self.assertIn("fifo_read_failed", self._warning_events(events))
+        self.assertIn("ppg_fifo_read_recovery", self._warning_events(events))
+        self.assertTrue(self._resync_events(events))
+
+    def test_imu_read_failure_resets_and_recovers(self):
+        ppg, imu, events = self.replay("imu_read_fail")
+        self.assertEqual([r[0] for r in imu], list(range(len(imu))))
+        self.assertEqual(len(imu), 509)
+        self.assertEqual(len(ppg), 512)
+        self.assertIn("imu_fifo_read_failed", self._warning_events(events))
+        self.assertIn("imu_fifo_read_recovery", self._warning_events(events))
+
+    def test_ppg_read_failure_reset_retry_recovers(self):
+        ppg, imu, events = self.replay("read_retry")
+        self.assertEqual([r[0] for r in ppg], list(range(len(ppg))))
+        self.assertEqual(len(ppg), 510)
+        self.assertIn("fifo_read_failed", self._warning_events(events))
+        self.assertIn("ppg_fifo_reset_retry", self._warning_events(events))
+        self.assertTrue(self._resync_events(events))
+
+    def test_imu_read_failure_reset_retry_recovers(self):
+        ppg, imu, events = self.replay("imu_read_retry")
+        self.assertEqual([r[0] for r in imu], list(range(len(imu))))
+        self.assertEqual(len(imu), 508)
+        self.assertIn("imu_fifo_read_failed", self._warning_events(events))
+        self.assertIn("imu_fifo_reset_retry", self._warning_events(events))
+
+    def test_read_failure_reset_survives_full_pipeline(self):
+        # Consumer is stalled while the IMU read fails and the FIFO reset
+        # succeeds. The sticky reset must survive message-buffer drops so
+        # the first resumed IMU report is calibrating, not stale state.
+        ppg, imu, events = self.replay("read_pressure")
+        self.assertIn("imu_fifo_read_failed", self._warning_events(events))
+        self.assertIn("imu_fifo_read_recovery", self._warning_events(events))
+        motion = [e for k, e in events if k == "motion"]
+        self.assertEqual(motion[0]["status"], "calibrating")
+        self.assertTrue(imu)
+        self.assertEqual(imu[-1][0], 508)
+
     def test_no_imu(self):
         ppg, imu, events = self.replay("missing")
         self.assertEqual(len(ppg), 512)

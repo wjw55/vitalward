@@ -19,6 +19,7 @@ typedef struct {
     int64_t last_ppg_clock_warning_us;
     uint8_t latest_fifo_available;
     uint8_t pending_overflow;
+    bool ppg_reset_pending;
     bool timestamp_initialized;
     int64_t acquisition_start_time_us;
     int64_t next_sample_timestamp_us;

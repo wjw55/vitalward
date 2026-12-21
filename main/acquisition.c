@@ -47,10 +47,37 @@ static void print_i2c_warning_throttled(
     *last_warning_time_us = now_us;
 }
 
+/* Attempt a PPG FIFO reset after a failed sample-data read. Hardware
+ * consumption on the failed transaction is unknown, so queued samples are
+ * discarded rather than re-read. Returns ESP_OK only when the reset
+ * completed; the caller keeps ppg_reset_pending set otherwise. */
+static esp_err_t ppg_attempt_fifo_reset(acquisition_state_t *s)
+{
+    esp_err_t result = max30102_reset_fifo();
+    if (result == ESP_OK) {
+        s->ppg_reset_pending = false;
+        s->timestamp_initialized = false;
+        s->latest_fifo_available = 0;
+        s->next_timestamp_lag_warning_us = TIMESTAMP_LAG_WARNING_STEP_US;
+    }
+    return result;
+}
+
 static void drain_ppg(acquisition_state_t *s)
 {
     uint8_t samples = 0;
     bool skip_fifo_drain = false;
+
+    // Finish a pending reset from a failed sample-data read before trusting
+    // any overflow or pointer state.
+    if (s->ppg_reset_pending) {
+        esp_err_t result = ppg_attempt_fifo_reset(s);
+        pipeline_status("# warning event=ppg_fifo_reset_retry action=%s i2c_errors=%" PRIu32 "\n",
+                        s->ppg_reset_pending ? "fifo_reset_failed" : "fifo_reset",
+                        max30102_get_i2c_error_count());
+        (void)result;
+        return;
+    }
 
     // A partial reset can clear the hardware overflow flag before the last
     // register write fails. Finish that reset before trusting any pointers.
@@ -206,6 +233,19 @@ static void drain_ppg(acquisition_state_t *s)
         } else {
             pipeline_status("# warning event=fifo_read_failed i2c_errors=%" PRIu32 "\n",
                    max30102_get_i2c_error_count());
+            // How much of the sample the failed transaction consumed is
+            // unknown, so do not publish it or any remaining queued samples.
+            // Mark the discontinuity now; the sticky pipeline reset flag
+            // survives a full message buffer until a resumed sample posts.
+            pipeline_reset_ppg();
+            s->timestamp_initialized = false;
+            s->latest_fifo_available = 0;
+            s->ppg_reset_pending = true;
+            esp_err_t reset_result = ppg_attempt_fifo_reset(s);
+            pipeline_status("# warning event=ppg_fifo_read_recovery action=%s i2c_errors=%" PRIu32 "\n",
+                            s->ppg_reset_pending ? "fifo_reset_failed" : "fifo_reset",
+                            max30102_get_i2c_error_count());
+            (void)reset_result;
             break;
         }
 
@@ -285,6 +325,20 @@ static void drain_imu(acquisition_state_t *s)
                 pipeline_status("# warning event=imu_fifo_read_failed error=%s i2c_errors=%" PRIu32 "\n",
                        esp_err_to_name(imu_read_result),
                        adxl345_get_i2c_error_count());
+                // Consumption by the failed transaction is unknown, so do
+                // not publish it or any remaining queued samples. The
+                // sticky reset flag survives a full message buffer until a
+                // resumed sample posts; a failed reset stays pending and is
+                // retried at the top of the next drain.
+                pipeline_reset_imu();
+                s->imu_timestamp_initialized = false;
+                s->latest_imu_fifo_entries = 0;
+                s->imu_reset_pending = true;
+                esp_err_t reset_result = adxl345_reset_fifo();
+                s->imu_reset_pending = reset_result != ESP_OK;
+                pipeline_status("# warning event=imu_fifo_read_recovery action=%s i2c_errors=%" PRIu32 "\n",
+                               s->imu_reset_pending ? "fifo_reset_failed" : "fifo_reset",
+                               adxl345_get_i2c_error_count());
                 break;
             }
 
