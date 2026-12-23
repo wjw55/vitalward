@@ -70,5 +70,10 @@ void diagnostics_report(const acquisition_state_t *s)
                s->imu_clock_adjustment_count,
                s->imu_clock_adjustment_total_us);
     }
+    telemetry_printf("# acquisition_stats interrupt_wakeups=%" PRIu32
+                     " timeout_wakeups=%" PRIu32 " level_rechecks=%" PRIu32
+                     " coalesced_notifications=%" PRIu32 "\n",
+                     s->interrupt_wakeups, s->timeout_wakeups, s->level_rechecks,
+                     s->coalesced_notifications);
     telemetry_print_ble_stats();
 }

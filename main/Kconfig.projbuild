@@ -1,3 +1,15 @@
+menu "PPG logger acquisition"
+
+config MAX30102_INT_GPIO
+    int "MAX30102 INT GPIO number"
+    range 0 48
+    default 1
+    help
+        Active-low PPG_RDY input. GPIO1 (XIAO ESP32-S3 D0) is proposed
+        pending wiring confirmation. Choose a free, exposed input pin.
+
+endmenu
+
 menu "PPG logger motion classification"
 
 config MOTION_THRESHOLD_MG

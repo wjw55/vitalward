@@ -18,6 +18,7 @@ typedef struct {
     uint32_t ppg_clock_rejected_observations;
     int64_t last_ppg_clock_warning_us;
     uint8_t latest_fifo_available;
+    int64_t ppg_empty_since_us;
     uint8_t pending_overflow;
     bool ppg_reset_pending;
     bool timestamp_initialized;
@@ -44,9 +45,13 @@ typedef struct {
     uint32_t ppg_errors;
     uint32_t imu_errors;
     int64_t stats_now_us;
+    uint32_t interrupt_wakeups;
+    uint32_t timeout_wakeups;
+    uint32_t level_rechecks;
+    uint32_t coalesced_notifications;
     int64_t max_poll_gap_us;
     int64_t max_service_us;
     uint32_t stack_free;
 } acquisition_state_t;
 
-bool acquisition_start(bool imu_enabled);
+void acquisition_run(bool imu_enabled);

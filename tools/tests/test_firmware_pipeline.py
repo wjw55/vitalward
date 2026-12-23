@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from collect_ppg import parse_firmware_status_line, parse_imu_row, parse_ppg_row
 
 
-@unittest.skipUnless(shutil.which("gcc"), "host GCC required for firmware integration")
+@unittest.skipUnless(shutil.which("gcc") or shutil.which("cl"), "host C compiler required")
 class FirmwareTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -20,21 +20,28 @@ class FirmwareTests(unittest.TestCase):
         cls.addClassCleanup(work.cleanup)
         tmp = Path(work.name)
         (tmp / "freertos").mkdir()
-        for name in ("esp_err", "esp_timer", "esp_system", "sdkconfig",
+        (tmp / "driver").mkdir()
+        for name in ("esp_err", "esp_timer", "esp_system", "esp_check", "esp_log",
+                     "sdkconfig", "driver/gpio", "driver/i2c",
                      "freertos/FreeRTOS", "freertos/task", "freertos/message_buffer"):
             (tmp / (name + ".h")).touch()
         cls.exe = tmp / "sensors.exe"
-        sources = ("acquisition", "pipeline", "processing", "diagnostics",
+        sources = ("main", "max30102", "acquisition", "pipeline", "processing", "diagnostics",
                    "motion_status", "live_hr", "ppg_clock")
-        subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-                        "-I", tmp, "-I", ROOT / "main", "-include", FIXTURES / "host_idf.h",
-                        *(ROOT / "main" / (name + ".c") for name in sources),
-                        FIXTURES / "test_pipeline.c", "-lm", "-o", cls.exe], check=True)
+        files = [ROOT / "main" / (name + ".c") for name in sources] + [FIXTURES / "test_pipeline.c"]
+        if shutil.which("gcc"):
+            command = ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                       "-I", tmp, "-I", ROOT / "main", "-include", FIXTURES / "host_idf.h",
+                       *files, "-lm", "-o", cls.exe]
+        else:
+            command = ["cl", "/nologo", "/std:c11", "/O2", "/I", tmp, "/I", ROOT / "main",
+                       "/FI" + str(FIXTURES / "host_idf.h"), *files, "/Fe:" + str(cls.exe)]
+        subprocess.run(command, check=True, cwd=tmp)
 
     def replay(self, scenario):
         lines = subprocess.check_output([self.exe, scenario], text=True, timeout=10).splitlines()
         ppg = [parse_ppg_row(s) for s in lines if s[0].isdigit()]
-        imu = [parse_imu_row(s) for s in lines if s.startswith("imu,")]
+        imu = [parse_imu_row(s) for s in lines if s.startswith("imu,") and s[4].isdigit()]
         status = [parse_firmware_status_line(s) for s in lines if s.startswith("#")]
         return ppg, imu, status
 
@@ -45,6 +52,50 @@ class FirmwareTests(unittest.TestCase):
         self.assertEqual(dict(events)["motion"]["status"], "still")
         self.assertEqual(dict(events)["hr"]["status"], "warming_up")
         self.assertEqual(dict(events)["stats"]["captured_samples"], 501)
+        wake = dict(events)["acquisition_stats"]
+        self.assertEqual(wake["interrupt_wakeups"], 498)
+        self.assertEqual(wake["timeout_wakeups"], 0)
+
+    def test_unwired_recovers_both_fifos_without_claiming_interrupts(self):
+        ppg, imu, events = self.replay("unwired")
+        self.assertEqual([r[1] for r in ppg], list(range(980, 6110, 10)))
+        self.assertEqual([r[1] for r in imu], list(range(1000, 6110, 10)))
+        wake = dict(events)["acquisition_stats"]
+        self.assertEqual(wake["interrupt_wakeups"], 0)
+        self.assertEqual(wake["timeout_wakeups"], 249)
+        self.assertEqual(wake["level_rechecks"], 0)
+
+    def test_notifications_during_both_drains_coalesce(self):
+        ppg, imu, events = self.replay("during_drain")
+        self.assertEqual((len(ppg), len(imu)), (512, 510))
+        wake = dict(events)["acquisition_stats"]
+        self.assertEqual(wake["coalesced_notifications"], 1)
+        self.assertEqual(wake["interrupt_wakeups"], 498)
+        self.assertEqual(wake["timeout_wakeups"], 0)
+
+    def test_low_without_edge_rechecks_then_bounds_retry(self):
+        ppg, imu, events = self.replay("missed")
+        self.assertEqual((len(ppg), len(imu)), (512, 510))
+        wake = dict(events)["acquisition_stats"]
+        self.assertEqual(wake["level_rechecks"], 1)
+        self.assertEqual(wake["timeout_wakeups"], 1)
+        self.assertEqual(wake["interrupt_wakeups"], 496)
+
+    def test_runtime_ack_error_preserves_both_drains(self):
+        ppg, imu, events = self.replay("ack_error")
+        self.assertIn("ppg_interrupt_ack_failed", self._warning_events(events))
+        self.assertEqual((len(ppg), len(imu)), (512, 510))
+        self.assertEqual(dict(events)["stats"]["i2c_errors"], 1)
+
+    def test_interrupt_setup_failures_stop_acquisition(self):
+        for case in ("gpio_fail", "service_fail", "handler_fail", "enable_fail", "ack_init_fail",
+                     "boot_reset", "boot_late_reset", "boot_lost_config"):
+            with self.subTest(case=case):
+                ppg, imu, events = self.replay(case)
+                self.assertEqual((ppg, imu), ([], []))
+                fault = dict(events)["warning"]
+                self.assertEqual(fault["event"], "ppg_interrupt_init_failed")
+                self.assertEqual(fault["action"], "acquisition_stopped")
 
     def test_pressure_and_recovery(self):
         ppg, imu, events = self.replay("pressure")
@@ -73,13 +124,92 @@ class FirmwareTests(unittest.TestCase):
 
     def test_partial_resets_are_retried_before_draining(self):
         ppg, imu, events = self.replay("retry")
-        self.assertEqual(ppg[3][:2], (3, 1050))
+        # The 1050 ms FIFO read fails after the pointer error at 1040 ms.
+        self.assertEqual(ppg[3][:2], (3, 1060))
         self.assertEqual(imu[2][:2], (2, 1040))
         warnings = [v["event"] for k, v in events if k == "warning"]
         self.assertIn("fifo_overflow_recovery_failed", warnings)
         self.assertIn("imu_fifo_reset_retry", warnings)
         self.assertEqual(dict(events)["stats"]["overflow_recoveries"], 1)
         self.assertEqual(dict(events)["imu_stats"]["fifo_overflows"], 1)
+
+    def test_near_full_fifo_with_no_possible_loss_is_drained(self):
+        # First pop at 1.7, 8 and 16 ms respectively. The last two cases
+        # hit the old guard exactly. None can have lost a sample.
+        for depth in (31, 30, 29):
+            with self.subTest(depth=depth):
+                ppg, imu, events = self.replay(f"safe_{depth}")
+                self.assertEqual([r[0] for r in ppg], list(range(511 + depth)))
+                self.assertEqual(len(imu), 510)
+                self.assertNotIn("ppg_fifo_overflow_risk", self._warning_events(events))
+                stats = dict(events)["stats"]
+                self.assertEqual((stats["ovf"], stats["timestamp_resyncs"]), (0, 0))
+
+    def test_overflow_between_counter_and_first_pop(self):
+        ppg, imu, events = self.replay("late_overflow")
+        self.assertEqual(ppg[7][:2], (7, 1080))
+        self.assertEqual(len(imu), 510)
+        self.assertEqual(dict(events)["stats"]["ovf"], 1)
+        self.assertEqual(dict(events)["stats"]["overflow_recoveries"], 1)
+        self.assertEqual(len(self._resync_events(events)), 1)
+        self.assert_hr_reset(events, 1080)
+
+    def assert_hr_reset(self, events, resumed_ms):
+        # A sticky pipeline reset restarts the HR report clock on the first
+        # accepted sample after a discontinuity.
+        first_hr = next(fields for kind, fields in events if kind == "hr")
+        self.assertEqual(first_hr["timestamp_ms"], resumed_ms + 1000)
+
+    def test_pop_erases_overflow_evidence(self):
+        for scenario, resumed_ms in (("pop_race", 1090), ("risk_retry", 1100)):
+            with self.subTest(scenario=scenario):
+                ppg, imu, events = self.replay(scenario)
+                self.assertEqual(ppg[7][:2], (7, resumed_ms))
+                self.assertEqual([r[0] for r in ppg], list(range(len(ppg))))
+                self.assertEqual(len(imu), 510)
+                warnings = self._warning_events(events)
+                self.assertEqual(warnings.count("ppg_fifo_overflow_risk"), 1)
+                self.assert_hr_reset(events, resumed_ms)
+                self.assertEqual("ppg_fifo_reset_retry" in warnings, scenario == "risk_retry")
+                self.assertEqual(dict(events)["stats"]["ovf"], 0)
+                self.assertEqual(dict(events)["stats"]["timestamp_resyncs"], 1)
+                self.assertEqual(len(self._resync_events(events)), 1)
+
+    def test_power_reset_restores_ppg_and_keeps_imu_running(self):
+        for scenario, resumed_ms in (("power_reset", 1160), ("power_retry", 2260),
+                                      ("power_ack_fail", 1160)):
+            with self.subTest(scenario=scenario):
+                ppg, imu, events = self.replay(scenario)
+                self.assertEqual(ppg[7][:2], (7, resumed_ms))
+                self.assertEqual([r[0] for r in ppg], list(range(len(ppg))))
+                self.assertEqual([r[1] for r in imu], list(range(1000, imu[-1][1] + 1, 10)))
+                self.assertGreater(imu[-1][1], resumed_ms)
+                warnings = self._warning_events(events)
+                cause = "ppg_interrupt_config_lost" if scenario == "power_ack_fail" else "ppg_power_ready"
+                self.assertEqual(warnings.count(cause), 1)
+                self.assert_hr_reset(events, resumed_ms)
+                self.assertEqual(warnings.count("ppg_power_recovery"), 1)
+                self.assertEqual("ppg_power_recovery_failed" in warnings, scenario == "power_retry")
+                self.assertEqual(dict(events)["stats"]["ovf"], 0)
+                self.assertEqual(dict(events)["stats"]["timestamp_resyncs"], 1)
+                self.assertGreater(dict(events)["acquisition_stats"]["interrupt_wakeups"], 300)
+                self.assertEqual(len(self._resync_events(events)), 1)
+
+    def test_power_loss_during_drain_with_and_without_latched_status(self):
+        for scenario, resume_seq in (("power_drain_keep", 7), ("power_drain_clear", 7),
+                                     ("power_second_pop", 8), ("power_silent", 7)):
+            with self.subTest(scenario=scenario):
+                ppg, imu, events = self.replay(scenario)
+                self.assertEqual([r[0] for r in ppg], list(range(len(ppg))))
+                self.assertTrue(all(r[2:] == (70000 + r[0], 100000) for r in ppg))
+                self.assertEqual([r[1] for r in imu], list(range(1000, imu[-1][1] + 1, 10)))
+                warnings = self._warning_events(events)
+                cause = "ppg_stream_inactive" if scenario == "power_silent" else "ppg_interrupt_config_lost"
+                self.assertEqual(warnings.count(cause), 1)
+                self.assertEqual(warnings.count("ppg_power_recovery"), 1)
+                self.assertEqual([e["sample_seq"] for e in self._resync_events(events)], [resume_seq])
+                self.assert_hr_reset(events, ppg[resume_seq][1])
+                self.assertGreater(dict(events)["acquisition_stats"]["interrupt_wakeups"], 300)
 
     def _warning_events(self, events):
         return [v["event"] for k, v in events if k == "warning"]

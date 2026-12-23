@@ -36,7 +36,7 @@ policy, stationary models and shadow classifier are unchanged.
 
 ## Limits
 
-FIFO polling and I2C latency mean the observed time is not an exact optical
+Task wakeup and I2C latency mean the observed time is not an exact optical
 data-ready timestamp. Small residual phase error and the absence of lag warnings
 do not prove sub-millisecond PPG/IMU alignment. The fixed controller is tested
 for regular acquisition with modest FIFO batches; sustained backlog, large

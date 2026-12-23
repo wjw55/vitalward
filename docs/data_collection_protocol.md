@@ -30,7 +30,10 @@ Typical MAX30102 wiring:
 | GND | GND |
 | SDA | GPIO 5 (XIAO D4) |
 | SCL | GPIO 6 (XIAO D5) |
-| INT | Not used |
+| INT | GPIO 1 (XIAO D0) proposed for development firmware, pending wiring confirmation |
+
+Physical interrupt validation is pending. Follow the [INT wiring and wakeup checks](operating_reference.md#wiring)
+before using this firmware for collection. Timeout recovery can produce samples without INT.
 
 The ADXL345 shares SDA GPIO 5 and SCL GPIO 6, uses 3.3 V and common ground, has `CS` configured for I2C, and has `SDO/ALT ADDRESS` tied low for address `0x53`. Its interrupt pins are unused.
 

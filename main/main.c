@@ -2,7 +2,9 @@
 
 #include "acquisition.h"
 #include "pipeline.h"
+#include "driver/gpio.h"
 #include "driver/i2c.h"
+#include "sdkconfig.h"
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -35,8 +37,7 @@ static esp_err_t i2c_master_init(void)
     return i2c_driver_install(I2C_MASTER_PORT, config.mode, 0, 0, 0);
 }
 
-// A BLE subscriber often arrives after boot. Repeat terminal startup faults
-// from the main task while it is still the only telemetry writer.
+// Repeat terminal faults for late BLE subscribers before the worker takes over.
 static void startup_fault(const char *event, esp_err_t error)
 {
     for (;;) {
@@ -46,14 +47,55 @@ static void startup_fault(const char *event, esp_err_t error)
     }
 }
 
-void app_main(void)
+static void ppg_ready_isr(void *arg)
 {
-    esp_err_t result = telemetry_init();
-    if (result != ESP_OK) {
-        printf("# warning event=ble_init_failed error=%s action=usb_only\n", esp_err_to_name(result));
+    BaseType_t woken = pdFALSE;
+    vTaskNotifyGiveFromISR((TaskHandle_t)arg, &woken);
+    if (woken) {
+        portYIELD_FROM_ISR();
     }
+}
 
-    result = i2c_master_init();
+static esp_err_t ppg_interrupt_init(void)
+{
+    const int pin = CONFIG_MAX30102_INT_GPIO;
+    if (!GPIO_IS_VALID_GPIO(pin) || pin == I2C_MASTER_SDA_IO || pin == I2C_MASTER_SCL_IO) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const gpio_config_t input = {
+        .pin_bit_mask = 1ULL << pin,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    esp_err_t result = gpio_config(&input);
+    if (result != ESP_OK) {
+        return result;
+    }
+    result = gpio_install_isr_service(0);
+    if (result != ESP_OK) {
+        return result;
+    }
+    result = gpio_set_intr_type(pin, GPIO_INTR_NEGEDGE);
+    if (result != ESP_OK) {
+        return result;
+    }
+    result = gpio_isr_handler_add(pin, ppg_ready_isr, xTaskGetCurrentTaskHandle());
+    if (result != ESP_OK) {
+        return result;
+    }
+    result = max30102_enable_ppg_ready();
+    if (result != ESP_OK) {
+        gpio_isr_handler_remove(pin);
+    }
+    return result;
+}
+
+static void acquisition_task(void *arg)
+{
+    (void)arg;
+    esp_err_t result = i2c_master_init();
     if (result != ESP_OK) {
         startup_fault("bus_init_failed", result);
     }
@@ -76,6 +118,11 @@ void app_main(void)
         telemetry_printf("# warning event=imu_not_detected address=0x%02X action=ppg_only\n", ADXL345_I2C_ADDRESS);
     }
 
+    result = ppg_interrupt_init();
+    if (result != ESP_OK) {
+        startup_fault("ppg_interrupt_init_failed", result);
+    }
+
     telemetry_printf("sample_seq,timestamp_ms,red,ir\n");
     if (imu_enabled) {
         telemetry_printf("imu,imu_seq,timestamp_ms,x_raw,y_raw,z_raw\n");
@@ -85,10 +132,17 @@ void app_main(void)
     if (!pipeline_start()) {
         startup_fault("pipeline_start_failed", ESP_ERR_NO_MEM);
     }
-    if (!acquisition_start(imu_enabled)) {
-        for (;;) {
-            pipeline_status("# warning event=acquisition_start_failed action=acquisition_stopped\n");
-            vTaskDelay(pdMS_TO_TICKS(5000));
-        }
+    acquisition_run(imu_enabled);
+}
+
+void app_main(void)
+{
+    esp_err_t result = telemetry_init();
+    if (result != ESP_OK) {
+        printf("# warning event=ble_init_failed error=%s action=usb_only\n", esp_err_to_name(result));
+    }
+    if (xTaskCreate(acquisition_task, "acquisition", 6144, NULL,
+                    tskIDLE_PRIORITY + 4, NULL) != pdPASS) {
+        startup_fault("acquisition_start_failed", ESP_ERR_NO_MEM);
     }
 }
