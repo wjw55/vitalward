@@ -1,12 +1,34 @@
 # FreeRTOS validation and engineering review
 
+## PPG_RDY hardware follow-up · deferred
+
+For the software review of `feature/ppg-ready-acquisition`, track the INT wire
+and physical validation separately. The proposed input remains GPIO1 (XIAO D0).
+**Hardware validation is pending.** The earlier bench results below predate
+interrupt-driven acquisition. Keep the existing flashed firmware in place
+until a separate bench session.
+
+The host test `test_unwired_recovers_both_fifos_without_claiming_interrupts`
+exercises the bounded timeout with INT disconnected. In a separate ten-minute
+simulation of firmware commit `8331520`, the unwired run delivered all 59,811
+scripted PPG samples and 60,982 IMU samples with zero interrupt wakeups.
+A second simulation injected a silent sensor reset. PPG resumed after one
+reinitialization and the IMU sample count stayed at 60,982.
+
+### Bench checklist
+
+- [ ] Confirm D0 is free and verify the breakout's INT pull-up and idle voltage.
+- [ ] Run the [unwired control and connected checks](operating_reference.md#wiring)
+      with power off for wiring changes. Record the firmware commit and actual pin.
+- [ ] Save the INT edge trace and changes in `interrupt_wakeups`, `timeout_wakeups`
+      and `level_rechecks`. Confirm that interrupts drive acquisition when wired.
+- [ ] Compare PPG and IMU rates, sequence gaps, FIFO resets, clock errors and
+      transport drops in both runs. Record the results here before claiming
+      physical interrupt validation.
+
+## Earlier FreeRTOS decision
+
 19 December 2026 · ESP32-S3 · feature/freertos-architecture
-
-**PPG_RDY hardware validation is pending.** The bench results below predate
-interrupt-driven acquisition. Follow the [wired and unwired checks](operating_reference.md#wiring)
-before drawing conclusions about interrupt timing or reliability.
-
-## Decision
 
 The V2 bench results support merging for the tested personal-project workload once a clean feature build confirms the tracked configuration. The original CI review had no board access. The subsequent Windows bench runs below cover the feature worktree at 68fa951 with local configuration changes. The summaries do not identify the flashed binary by hash or include a paired main run.
 
