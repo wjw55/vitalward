@@ -7,24 +7,38 @@ Start with the [baseline and design rationale](rtos_design.md). See the [validat
 ```mermaid
 flowchart TD
     A["app_main"] --> B["telemetry_init · USB and optional BLE"]
-    B --> C{"I²C and MAX ready?"}
+    B --> T{"Acquisition task created?"}
+    T -->|No| D
+    T -->|Yes| C{"Task initializes I²C and MAX"}
     C -->|No| D["Repeat startup fault every 5 s"]
-    C -->|Yes| E{"ADXL ready?"}
-    E -->|Yes| F["Emit both headers"]
-    E -->|No| G["PPG header and IMU warning"]
-    F --> H["pipeline_start"]
-    G --> H
+    C -->|Yes| E["Probe and initialize optional ADXL"]
+    E --> F{"GPIO ISR and PPG_RDY ready?"}
+    F -->|No| D
+    F -->|Yes| H["Emit headers and start pipeline"]
     H -->|Failed| D
-    H -->|Ready| I["acquisition_start"]
-    I -->|Failed| J["Queue startup fault every 5 s"]
-    I -->|Ready| K["Return from app_main"]
+    H -->|Ready| I["Service both FIFOs"]
+    I --> J["Wait for INT or timeout"]
+    J --> I
 ```
 
 Open [main.c](../main/main.c). ESP-IDF already runs the scheduler when it calls app_main. Do not call vTaskStartScheduler. First telemetry_init installs or reuses USB Serial/JTAG and creates the BLE queues and status stream. It sets up NVS, NimBLE and GATT, starts the TX task, then starts the NimBLE host. This order prevents an active subscriber with no sender if TX task creation fails. A BLE initialization error permits USB collection if the USB driver is working. When both links fail, use the console or debugger.
 
 i2c_master_init installs port 0 at 100 kHz. The MAX30102 at 0x57 must probe and initialize successfully. The ADXL345 at 0x53 is optional. Its absence produces PPG only, an initial warning and periodic motion reports marked imu_unavailable. Startup faults require intervention and restart. They repeat so that a late BLE subscriber can see them. There is no automatic sensor hot-plug detection.
 
-Startup writes headers before the worker takes over. pipeline_start allocates the message buffer and creates the waiting consumer. acquisition_start passes a pointer to persistent state and creates the producer last. This matters because a higher-priority task may run before its creation call returns. No worker points into the main task's stack. Once startup succeeds, the main task can exit. If only acquisition creation fails, app_main becomes the sole producer of periodic error messages and the worker remains the only transport writer.
+After creating acquisition, app_main can return. Acquisition clears the cold power-on latch before configuring the MAX30102. It registers its own task handle with the falling-edge GPIO handler before enabling PPG_RDY, then reads back the sampling settings and interrupt enable. A mismatch or fresh PWR_RDY at final acknowledgement stops startup and repeats the fault. Acquisition emits the headers before pipeline_start creates the waiting consumer. The worker then owns all telemetry writes.
+
+The ISR only signals acquisition with a task notification. Acquisition drains once at startup even if the line was already asserted. During streaming each subsequent wake reads MAX30102 status 1 before checking both FIFOs, including on FIFO reset retries. FIFO depth drives the number of reads. A notification during a drain stays pending even if reading FIFO data releases INT. A low pin without a notification triggers one immediate recheck, then a bounded wait prevents spinning on a stuck line.
+
+### Recovery during acquisition
+
+The [MAX30102 register descriptions, pages 12–14](https://www.analog.com/media/en/technical-documentation/data-sheets/max30102.pdf) explain two cases where reading a register clears evidence of a fault.
+
+- Reading a complete FIFO sample clears the overflow counter. With N free slots, the first arrival can be immediate, but only arrival N+1 can be lost. Acquisition budgets 8 ms per interval, 20% shorter than the nominal 10 ms. At depths 31, 30 and 29 the first read must finish before 8, 16 and 24 ms respectively. Each completed safe read frees another slot. A long delay can still trigger a conservative reset. A confirmed hardware loss follows the existing overflow path. Otherwise `ppg_fifo_overflow_risk` reports an uncertain batch and `ovf` stays unchanged. A failed reset remains pending.
+- During streaming, `ppg_power_ready` indicates configuration loss. A failed status read triggers full configuration verification. After each FIFO read, acquisition checks the PPG_RDY enable bit before publishing because a brownout clears it even if the power indication has disappeared. A mismatch produces `ppg_interrupt_config_lost`. A failed verification transaction discards the untrusted read and resets the FIFO. Empty FIFO observations spanning 100 ms trigger `ppg_stream_inactive` independently of the GPIO wakeup count.
+
+On configuration loss or inactivity, acquisition resets the sensor, continues servicing the IMU during the 100 ms wait, then reapplies and verifies the boot settings. A failed attempt produces `ppg_power_recovery_failed` and retries after one second. No PPG data is accepted until recovery succeeds.
+
+Both paths invalidate the PPG timestamp cursor and flag the first accepted PPG record for filter reset. They preserve the IMU cursor and both sequence counters. Check warning events alongside `timestamp_resyncs` because a discarded batch can leave the emitted sequence contiguous.
 
 **Checkpoint** · Why emit headers before starting the worker? Why would passing a pointer to a local variable in app_main be unsafe even if startup always succeeds?
 
@@ -54,7 +68,7 @@ flowchart TD
 
 1. [max30102.c](../main/max30102.c) reads the overflow counter and FIFO pointers. max30102_read_fifo_sample reads six bytes starting at register 0x07. Each three-byte value is masked to 18 bits. For example, red 80000 and IR 100000 are valid inputs.
 2. [acquisition.c](../main/acquisition.c) owns both sequence generators and clocks. drain_ppg checks overflow before reading pointers. [ppg_clock.c](../main/ppg_clock.c) backdates the oldest sample. On later batches ppg_clock_observe makes one bounded phase adjustment per observation. The 1 ms minimum spacing is a monotonicity guard. A rejected observation increments the existing counter. A reset invalidates the cursor.
-3. [pipeline.c](../main/pipeline.c) copies the sequence, reconstructed milliseconds, raw pair, filter-reset flag and enqueue time. Its post function never waits for space. The acquisition cursor and sequence advance on every successful sensor read, including a record that fails to enqueue. The example's next values are 421 and 4210 ms.
+3. [pipeline.c](../main/pipeline.c) copies the sequence, reconstructed milliseconds, raw pair, filter-reset flag and enqueue time. Its post function never waits for space. The acquisition cursor and sequence advance on every trusted sample, including a record that fails to enqueue. The example's next values are 421 and 4210 ms.
 4. [processing.c](../main/processing.c) runs process_ppg. It resets the live filter if flagged, calls telemetry_ppg_sample, then updates [live_hr.c](../main/live_hr.c) with IR, reconstructed time and the existing IR contact threshold. HR is a separate periodic status. For IMU, drain_imu reads signed axes via [adxl345.c](../main/adxl345.c). process_imu feeds [motion_status.c](../main/motion_status.c), which estimates gravity, maintains a 100-sample dynamic RMS window and applies warmup, hysteresis and dwell. The tracked threshold is 50 mg. A configured zero stays in calibration.
 5. [telemetry.c](../main/telemetry.c) sends the USB line `420,4200,80000,100000` followed by a newline. A subscribed BLE client gets the numeric fields through a separate queue. build_ppg_packet starts each compact batch with an absolute sequence and time. Only consecutive sequences with 8–15 ms increments join that batch. A discontinuity starts another batch. Values that cannot fit use the existing absolute encoding. BLE carries 32-bit absolute sequence and millisecond fields, while the USB formatter accepts 64-bit fields. Plan for wrap on long runs.
 6. [line_transport.py](../tools/line_transport.py) exposes SerialLineSource.readline and BleLineSource.readline. BleLineSource._notification uses BleTelemetryDecoder.decode to reconstruct line bytes. [collect_ppg.py](../tools/collect_ppg.py) parses rows with parse_ppg_row and parse_imu_row and separates comments via parse_firmware_status_line. New diagnostic comments are parseable. The existing metadata mapper only persists recognized fields, so retain the raw line log for V2 measurements.
@@ -66,7 +80,7 @@ flowchart TD
 
 | Execution context | Priority | Stack | Owns | Sleeps or blocks on |
 | --- | --- | --- | --- | --- |
-| acquisition | idle + 4, unpinned | 6144 B | I²C, cursor state, drop counters, producer | Driver transactions, then relative delay of at least one tick |
+| acquisition | idle + 4, unpinned | 6144 B | I²C, cursor state, drop counters, producer | PPG_RDY notification with a 20 ms recovery timeout |
 | processing | idle + 2, core 1 | 6144 B | Consumer, HR, motion, CSV, telemetry enqueue | xMessageBufferReceive with portMAX_DELAY |
 | ble_telemetry | idle + 1, core 1 | 4096 B | Pending packet, held samples, fragment sequence, queue reads | Idle delay or one-shot timer notification |
 | NimBLE host | IDF configuration | IDF configuration | GAP/GATT events | nimble_port_run |
@@ -78,15 +92,15 @@ These values target the dual-core ESP32-S3. The worker uses float, so explicit a
 
 | Event | Acquisition | Processing | BLE |
 | --- | --- | --- | --- |
-| Both FIFOs accumulating | Delayed | Waiting for a message | Waiting for a client or timer |
-| Poll becomes ready | Reads depth and saves observation | Blocked | Can run if ready |
+| Both FIFOs accumulating | Waiting for INT or timeout | Waiting for a message | Waiting for a client or timer |
+| Acquisition wakes | Acknowledges INT, reads depth and saves observation | Blocked | Can run if ready |
 | First read succeeds | Posts a copy and proceeds to next read | Ready, may run concurrently on another core | Queued samples await pacing |
-| Drains finish | Delays | Formats, filters, enqueues and blocks on empty | Can pack and send |
-| Notification fails | Continues polling | Continues until transport queues fill | Holds packet for retry |
-| Worker stalls | Continues polling, starts counting drops if necessary | Input backlog grows | May drain existing backlog unless starved |
+| Drains finish | Checks INT and pending notifications | Formats, filters, enqueues and blocks on empty | Can pack and send |
+| BLE notification fails | Continues acquisition | Continues until transport queues fill | Holds packet for retry |
+| Worker stalls | Continues acquisition, starts counting drops if necessary | Input backlog grows | May drain existing backlog unless starved |
 | Worker resumes | Next accepted record carries reset flag after loss | Processes retained records, resets affected filter at gap | Sends new independent batches |
 
-A 10 ms requested delay is relative to the end of work. With a 100 Hz tick the next tick boundary may be very near. A 10 ms sleep request, a 100 Hz sensor, a depth observation and a host receive timestamp refer to four different events. To estimate downstream delay use posted_us and dequeue time. To estimate oscillator drift use reconstructed times, phase residuals and a separate reference. Moving the cursor to the worker would turn queue pressure into apparent sensor jitter.
+The 20 ms timeout spans two ticks at 100 Hz. Tick alignment, scheduling and I²C service time affect the actual gap. The existing `max_poll_gap_us` field measures the largest gap between service starts. The separate `# acquisition_stats` comment counts notification wakes, timeout wakes, low-level rechecks and extra notifications collapsed into a wake. The initial drain contributes to none of these counters. See the [wiring and validation procedure](operating_reference.md#wiring).
 
 ### What keeps this safe
 
@@ -96,7 +110,7 @@ A 10 ms requested delay is relative to the end of work. With a 100 Hz tick the n
 - A dropped sample sets a sticky reset for that sensor. The first subsequently accepted sample carries it. Already queued samples still belong to the earlier segment. A flag on the record is essential because immediately changing the worker's filter from acquisition would reset it out of order. FIFO overflow uses the same boundary.
 - The BLE status stream has one writer after startup. Sender state and GAP changes share short telemetry_lock critical sections. No driver call, queue wait, allocation or notification send belongs inside the lock. A disconnect, unsubscribe or host reset increments session. New writes are gated until TX finishes any old write and drains queued, held and pending state. posted_us also rejects processing backlog predating subscription. Session purges count separately from enqueue failures. An accepted notification still does not prove reception.
 - A one-shot esp_timer calls wake_sender to notify only the TX task. Nominal delays are 7 ms below MTU 64 and 30 ms above or at 64. With a 100 Hz tick, a 7 ms tick conversion yields zero. A failed timer falls back to a delay of at least one tick and increments pacing_errors. TX offers a status fragment after four raw packets. At MTU 23 the theoretical capacity is two normal samples per packet. At 7 ms with four of five packets carrying samples, the ideal ceiling is about 229 samples/s before retries or scheduling costs. Compare that small margin with 200 samples/s combined. Validate it on Windows.
-- No sensor mutex, counting semaphore or additional monitoring task is required. A future watermark interrupt should signal the acquisition owner and retain timeout polling. Confirm wiring and remeasure phase error first.
+- Only the MAX30102 signals acquisition. Independent IMU sample timing still comes from the ADXL FIFO and its clock cursor.
 
 **Checkpoint** · How could a higher processing priority increase BLE drops? Why is an overflow reset flag attached to the next accepted sample safer than clearing the filter immediately?
 

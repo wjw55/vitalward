@@ -46,7 +46,29 @@ locally and ignored by Git.
 | GND | GND |
 | SDA | GPIO 5 (XIAO D4) |
 | SCL | GPIO 6 (XIAO D5) |
-| INT | Not used |
+| INT | GPIO 1 (XIAO D0), proposed default pending wiring confirmation |
+
+**Physical interrupt validation is pending.** Connect MAX30102 INT to the
+configured input with a common ground. The [XIAO ESP32-S3 pin map](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/)
+maps D0 to GPIO1. Confirm that pad is free on the actual assembly. To use a
+different free input, set `CONFIG_MAX30102_INT_GPIO` under **PPG logger
+acquisition** in `idf.py menuconfig`. Leave GPIO5 and GPIO6 for I²C.
+The [MAX30102 INT output](https://www.analog.com/media/en/technical-documentation/data-sheets/max30102.pdf)
+is active low and open drain. Check the breakout's pull-up and idle voltage
+for 3.3 V logic. The ESP32 input also enables its internal pull-up.
+
+At the bench, capture the raw `# acquisition_stats` comments every five seconds.
+Compare changes in the cumulative counters over several intervals.
+
+- With INT connected, verify falling edges on D0 and `interrupt_wakeups` rising
+  near the 100 Hz PPG rate. Investigate frequent `timeout_wakeups` or
+  `level_rechecks`. Check both streams, sequence gaps, FIFO resets and clock errors.
+- As a control, power down, disconnect INT, then restart. The bounded wait
+  still services both FIFOs after about 20 ms. Expect rising `timeout_wakeups`
+  and no sustained `interrupt_wakeups`. Receiving samples alone cannot validate INT.
+- Restore the wire with power off and repeat the connected check. A startup
+  warning with `event=ppg_interrupt_init_failed` stops acquisition. Check the
+  GPIO setting and sensor communication before restarting.
 
 The firmware enables internal I2C pullups, but many MAX30102 breakout boards already include pullups. If using a bare sensor board, add suitable external pullups, for example 4.7 kOhm to 3V3.
 

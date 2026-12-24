@@ -11,6 +11,9 @@
 #define MAX30102_I2C_TIMEOUT_MS 50
 
 #define MAX30102_REG_INTR_STATUS_1 0x00
+#define MAX30102_REG_INTR_ENABLE_1 0x02
+#define MAX30102_PPG_RDY_EN 0x40
+#define MAX30102_PWR_RDY 0x01
 #define MAX30102_REG_FIFO_WR_PTR 0x04
 #define MAX30102_REG_OVF_COUNTER 0x05
 #define MAX30102_REG_FIFO_RD_PTR 0x06
@@ -28,6 +31,14 @@
 #define MAX30102_SPO2_CONFIG_100HZ_18BIT 0x27
 #define MAX30102_LED_CURRENT_7_2MA 0x24
 #define MAX30102_EXPECTED_PART_ID 0x15
+
+static const struct { uint8_t reg, value; } settings[] = {
+    {MAX30102_REG_FIFO_CONFIG, MAX30102_FIFO_AVERAGE_1},
+    {MAX30102_REG_SPO2_CONFIG, MAX30102_SPO2_CONFIG_100HZ_18BIT},
+    {MAX30102_REG_LED1_PA, MAX30102_LED_CURRENT_7_2MA},
+    {MAX30102_REG_LED2_PA, MAX30102_LED_CURRENT_7_2MA},
+    {MAX30102_REG_MODE_CONFIG, MAX30102_MODE_SPO2}, // Start sampling last.
+};
 
 static const char *TAG = "max30102";
 static uint32_t i2c_error_count = 0;
@@ -96,23 +107,6 @@ bool max30102_is_connected(void)
     return true;
 }
 
-static esp_err_t max30102_verify_part_id(void)
-{
-    uint8_t part_id = 0;
-    ESP_RETURN_ON_ERROR(max30102_read_register(MAX30102_REG_PART_ID, &part_id), TAG, "Part ID read failed");
-
-    if (part_id != MAX30102_EXPECTED_PART_ID) {
-        ESP_LOGE(TAG,
-                 "Unexpected MAX30102 part ID: 0x%02X (expected 0x%02X)",
-                 part_id,
-                 MAX30102_EXPECTED_PART_ID);
-        return ESP_ERR_NOT_FOUND;
-    }
-
-    ESP_LOGI(TAG, "MAX30102 part ID verified: 0x%02X", part_id);
-    return ESP_OK;
-}
-
 esp_err_t max30102_reset_fifo(void)
 {
     // Runtime recovery reports errors through the acquisition pipeline.
@@ -126,28 +120,92 @@ esp_err_t max30102_reset_fifo(void)
     return result;
 }
 
+esp_err_t max30102_begin_reset(void)
+{
+    return max30102_write_register(MAX30102_REG_MODE_CONFIG, MAX30102_MODE_RESET);
+}
+
 esp_err_t max30102_init(void)
 {
-    ESP_RETURN_ON_ERROR(max30102_write_register(MAX30102_REG_MODE_CONFIG, MAX30102_MODE_RESET), TAG, "Reset failed");
-    vTaskDelay(pdMS_TO_TICKS(100));
-    ESP_RETURN_ON_ERROR(max30102_verify_part_id(), TAG, "Part ID verification failed");
-
-    // Start from an empty FIFO before streaming samples.
-    ESP_RETURN_ON_ERROR(max30102_reset_fifo(), TAG, "FIFO reset failed");
-
-    // FIFO reads: disable sample averaging so each FIFO entry is a raw red/IR sample pair.
-    ESP_RETURN_ON_ERROR(max30102_write_register(MAX30102_REG_FIFO_CONFIG, MAX30102_FIFO_AVERAGE_1), TAG, "FIFO config failed");
-    // Sampling rate: 100 samples/sec, 18-bit ADC pulse width, 4096 nA ADC range.
-    ESP_RETURN_ON_ERROR(max30102_write_register(MAX30102_REG_SPO2_CONFIG, MAX30102_SPO2_CONFIG_100HZ_18BIT), TAG, "SpO2 config failed");
-    // LED current: 0x24 is about 7.2 mA for both LEDs; adjust only if signal is weak or saturated.
-    ESP_RETURN_ON_ERROR(max30102_write_register(MAX30102_REG_LED1_PA, MAX30102_LED_CURRENT_7_2MA), TAG, "RED LED config failed");
-    ESP_RETURN_ON_ERROR(max30102_write_register(MAX30102_REG_LED2_PA, MAX30102_LED_CURRENT_7_2MA), TAG, "IR LED config failed");
-    ESP_RETURN_ON_ERROR(max30102_write_register(MAX30102_REG_MODE_CONFIG, MAX30102_MODE_SPO2), TAG, "SpO2 mode failed");
-
-    uint8_t interrupt_status = 0;
-    (void)max30102_read_register(MAX30102_REG_INTR_STATUS_1, &interrupt_status);
-
+    ESP_RETURN_ON_ERROR(max30102_begin_reset(), TAG, "Reset failed");
+    vTaskDelay(pdMS_TO_TICKS(MAX30102_RESET_WAIT_MS));
+    // Only this pre-configuration read may ignore the cold power-on latch.
+    ESP_RETURN_ON_ERROR(max30102_ack_interrupt(NULL), TAG, "Power-on status read failed");
+    ESP_RETURN_ON_ERROR(max30102_configure_after_reset(), TAG, "Sensor configuration failed");
+    ESP_LOGI(TAG, "MAX30102 part ID verified: 0x%02X", MAX30102_EXPECTED_PART_ID);
     return ESP_OK;
+}
+
+esp_err_t max30102_configure_after_reset(void)
+{
+    // Shared with runtime recovery. Leave reporting to the caller so that
+    // only the processing task writes telemetry after startup.
+    uint8_t part_id;
+    esp_err_t result = max30102_read_register(MAX30102_REG_PART_ID, &part_id);
+    if (result != ESP_OK) {
+        return result;
+    }
+    if (part_id != MAX30102_EXPECTED_PART_ID) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    result = max30102_reset_fifo();
+    for (size_t i = 0; result == ESP_OK && i < sizeof(settings) / sizeof(settings[0]); ++i) {
+        result = max30102_write_register(settings[i].reg, settings[i].value);
+    }
+    return result;
+}
+
+esp_err_t max30102_ack_interrupt(bool *power_ready)
+{
+    // Reading status 1 releases INT even if there is no FIFO data to read.
+    uint8_t status;
+    esp_err_t result = max30102_read_register(MAX30102_REG_INTR_STATUS_1, &status);
+    if (result == ESP_OK && power_ready != NULL) {
+        *power_ready = (status & MAX30102_PWR_RDY) != 0;
+    }
+    return result;
+}
+
+esp_err_t max30102_enable_ppg_ready(void)
+{
+    esp_err_t result = max30102_write_register(MAX30102_REG_INTR_ENABLE_1, MAX30102_PPG_RDY_EN);
+    if (result != ESP_OK) {
+        return result;
+    }
+    // A reset before enabling INT can leave only the enable register intact.
+    // Verify the entire configuration at both startup and recovery.
+    result = max30102_verify_configuration();
+    if (result != ESP_OK) {
+        return result;
+    }
+    bool power_ready = false;
+    result = max30102_ack_interrupt(&power_ready);
+    return power_ready ? ESP_ERR_INVALID_RESPONSE : result;
+}
+
+esp_err_t max30102_verify_configuration(void)
+{
+    for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i) {
+        uint8_t value;
+        esp_err_t result = max30102_read_register(settings[i].reg, &value);
+        if (result != ESP_OK) {
+            return result;
+        }
+        if (value != settings[i].value) {
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+    }
+    return max30102_verify_ppg_ready();
+}
+
+esp_err_t max30102_verify_ppg_ready(void)
+{
+    uint8_t enabled;
+    esp_err_t result = max30102_read_register(MAX30102_REG_INTR_ENABLE_1, &enabled);
+    if (result != ESP_OK) {
+        return result;
+    }
+    return enabled == MAX30102_PPG_RDY_EN ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
 }
 
 esp_err_t max30102_get_available_samples(uint8_t *samples)
@@ -171,7 +229,7 @@ esp_err_t max30102_get_available_samples(uint8_t *samples)
     if (write_pointer >= read_pointer) {
         *samples = write_pointer - read_pointer;
     } else {
-        *samples = 32 + write_pointer - read_pointer;
+        *samples = MAX30102_FIFO_DEPTH + write_pointer - read_pointer;
     }
 
     return ESP_OK;

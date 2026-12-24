@@ -1,6 +1,8 @@
 #include "acquisition.h"
 
 #include <inttypes.h>
+#include "driver/gpio.h"
+#include "sdkconfig.h"
 #include "pipeline.h"
 #include "esp_err.h"
 #include "esp_timer.h"
@@ -14,7 +16,9 @@
 _Static_assert(MAX30102_SAMPLE_PERIOD_US == PPG_CLOCK_PERIOD_US, "PPG clock period mismatch");
 
 #define DEBUG_SIGNAL_QUALITY 0
-#define SENSOR_POLL_DELAY_MS 10
+#define ACQUISITION_TIMEOUT_MS 20
+#define PPG_REINIT_RETRY_MS 1000
+#define PPG_INACTIVITY_US (10 * MAX30102_SAMPLE_PERIOD_US)
 #define ACQUISITION_STATS_PERIOD_MS 5000
 #define SIGNAL_QUALITY_STATUS_PERIOD_MS 1000
 #define SIGNAL_QUALITY_SATURATION_MARGIN 1000
@@ -22,7 +26,6 @@ _Static_assert(MAX30102_SAMPLE_PERIOD_US == PPG_CLOCK_PERIOD_US, "PPG clock peri
 #define I2C_WARNING_THROTTLE_MS 1000
 #define MOTION_STATUS_PERIOD_MS 1000
 
-static acquisition_state_t state;
 #if DEBUG_SIGNAL_QUALITY
 static uint32_t ir_min = MAX30102_ADC_MAX_VALUE;
 static uint32_t ir_max;
@@ -47,100 +50,125 @@ static void print_i2c_warning_throttled(
     *last_warning_time_us = now_us;
 }
 
-/* Attempt a PPG FIFO reset after a failed sample-data read. Hardware
- * consumption on the failed transaction is unknown, so queued samples are
- * discarded rather than re-read. Returns ESP_OK only when the reset
- * completed; the caller keeps ppg_reset_pending set otherwise. */
-static esp_err_t ppg_attempt_fifo_reset(acquisition_state_t *s)
+static void invalidate_ppg(acquisition_state_t *s)
 {
-    esp_err_t result = max30102_reset_fifo();
-    if (result == ESP_OK) {
-        s->ppg_reset_pending = false;
-        s->timestamp_initialized = false;
-        s->latest_fifo_available = 0;
-        s->next_timestamp_lag_warning_us = TIMESTAMP_LAG_WARNING_STEP_US;
-    }
-    return result;
+    pipeline_reset_ppg();
+    s->timestamp_initialized = false;
+    s->latest_fifo_available = 0;
+    s->ppg_empty_since_us = 0;
+    s->next_timestamp_lag_warning_us = TIMESTAMP_LAG_WARNING_STEP_US;
 }
 
-static void drain_ppg(acquisition_state_t *s)
+// Only a confirmed hardware count contributes to ovf. Keep it across partial
+// pointer resets, including a sensor power reset during a pending retry.
+static void finish_overflow(acquisition_state_t *s)
 {
-    uint8_t samples = 0;
-    bool skip_fifo_drain = false;
+    s->overflow_count_total += s->pending_overflow;
+    s->overflow_recovery_count++;
+    s->timestamp_resync_count++;
+    pipeline_status("# warning event=fifo_overflow count=%u total=%" PRIu32 "\n",
+                    (unsigned)s->pending_overflow, s->overflow_count_total);
+    pipeline_status("# warning event=fifo_overflow_recovery count=%" PRIu32
+                    " total=%" PRIu32 " sample_seq=%" PRIu64
+                    " action=fifo_reset timestamp_cursor=fresh\n",
+                    s->overflow_recovery_count, s->overflow_recovery_count, s->sample_seq);
+    s->pending_overflow = 0;
+}
 
-    // Finish a pending reset from a failed sample-data read before trusting
-    // any overflow or pointer state.
-    if (s->ppg_reset_pending) {
-        esp_err_t result = ppg_attempt_fifo_reset(s);
-        pipeline_status("# warning event=ppg_fifo_reset_retry action=%s i2c_errors=%" PRIu32 "\n",
-                        s->ppg_reset_pending ? "fifo_reset_failed" : "fifo_reset",
-                        max30102_get_i2c_error_count());
-        (void)result;
+static void recover_overflow(acquisition_state_t *s, uint8_t count)
+{
+    invalidate_ppg(s);
+    s->pending_overflow = count;
+    esp_err_t result = max30102_reset_fifo();
+    if (result == ESP_OK) {
+        finish_overflow(s);
+    } else {
+        pipeline_status("# warning event=fifo_overflow_recovery_failed count=%u total=%" PRIu32
+                        " sample_seq=%" PRIu64 " error=%s i2c_errors=%" PRIu32 "\n",
+                        (unsigned)count, s->overflow_count_total, s->sample_seq,
+                        esp_err_to_name(result), max30102_get_i2c_error_count());
+    }
+}
+
+static void reset_untrusted_fifo(acquisition_state_t *s, const char *event)
+{
+    invalidate_ppg(s);
+    s->ppg_reset_pending = max30102_reset_fifo() != ESP_OK;
+    pipeline_status("# warning event=%s action=%s i2c_errors=%" PRIu32 "\n", event,
+                    s->ppg_reset_pending ? "fifo_reset_failed" : "fifo_reset",
+                    max30102_get_i2c_error_count());
+}
+
+// The first arrival may be immediate. With N free slots it takes N+1
+// arrivals (N intervals) to lose data. Budget 8 ms per nominal 10 ms
+// interval, allowing a 20% shorter period. Credit only prior trusted pops.
+static bool fifo_at_risk(int64_t snapshot_us, uint8_t remaining)
+{
+    const int spare = MAX30102_FIFO_DEPTH - remaining;
+    return esp_timer_get_time() - snapshot_us >= spare * (MAX30102_SAMPLE_PERIOD_US * 4 / 5);
+}
+
+static void recover_fifo_risk(acquisition_state_t *s)
+{
+    uint8_t count = 0;
+    if (max30102_read_overflow_count(&count) == ESP_OK && count) {
+        recover_overflow(s, count);
         return;
     }
+    // The count may have been erased by the read. Report uncertainty without
+    // inventing lost samples or advancing the acquisition sequence.
+    s->timestamp_resync_count++;
+    reset_untrusted_fifo(s, "ppg_fifo_overflow_risk");
+}
 
-    // A partial reset can clear the hardware overflow flag before the last
-    // register write fails. Finish that reset before trusting any pointers.
+// Return a reason only when the sensor needs full reinitialization.
+static const char *drain_ppg(acquisition_state_t *s)
+{
+    if (s->ppg_reset_pending) {
+        reset_untrusted_fifo(s, "ppg_fifo_reset_retry");
+        return NULL;
+    }
+
     uint8_t overflow_count = s->pending_overflow;
-    esp_err_t overflow_result = overflow_count ? ESP_OK : max30102_read_overflow_count(&overflow_count);
-    if (overflow_result == ESP_OK) {
-        if (overflow_count > 0) {
-            skip_fifo_drain = true;
-            pipeline_reset_ppg();
-            s->timestamp_initialized = false;
-            s->latest_fifo_available = 0;
-            s->next_timestamp_lag_warning_us = TIMESTAMP_LAG_WARNING_STEP_US;
-
-            esp_err_t reset_result = max30102_reset_fifo();
-            s->pending_overflow = reset_result == ESP_OK ? 0 : overflow_count;
-            if (reset_result == ESP_OK) {
-                s->overflow_count_total += overflow_count;
-                s->overflow_recovery_count++;
-                s->timestamp_resync_count++;
-
-                pipeline_status("# warning event=fifo_overflow count=%u total=%" PRIu32 "\n",
-                       (unsigned)overflow_count,
-                       s->overflow_count_total);
-                pipeline_status("# warning event=fifo_overflow_recovery count=%" PRIu32
-                       " total=%" PRIu32 " sample_seq=%" PRIu64
-                       " action=fifo_reset timestamp_cursor=fresh\n",
-                       s->overflow_recovery_count,
-                       s->overflow_recovery_count,
-                       s->sample_seq);
-            } else {
-                pipeline_status("# warning event=fifo_overflow_recovery_failed count=%u total=%" PRIu32
-                       " sample_seq=%" PRIu64
-                       " error=%s i2c_errors=%" PRIu32 "\n",
-                       (unsigned)overflow_count,
-                       s->overflow_count_total,
-                       s->sample_seq,
-                       esp_err_to_name(reset_result),
-                       max30102_get_i2c_error_count());
-            }
-        }
-    } else {
-        skip_fifo_drain = true;
-        print_i2c_warning_throttled(
-            "overflow_counter_read_failed",
-            overflow_result,
-            esp_timer_get_time(),
-            &s->last_overflow_counter_warning_time_us);
-    }
-
-    if (!skip_fifo_drain) {
-        esp_err_t samples_result = max30102_get_available_samples(&samples);
-        if (samples_result == ESP_OK) {
-            s->latest_fifo_available = samples;
-        } else {
-            print_i2c_warning_throttled(
-                "fifo_pointer_read_failed",
-                samples_result,
-                esp_timer_get_time(),
-                &s->last_fifo_pointer_warning_time_us);
+    if (!overflow_count) {
+        esp_err_t result = max30102_read_overflow_count(&overflow_count);
+        if (result != ESP_OK) {
+            print_i2c_warning_throttled("overflow_counter_read_failed", result,
+                                        esp_timer_get_time(), &s->last_overflow_counter_warning_time_us);
+            return NULL;
         }
     }
+    if (overflow_count) {
+        recover_overflow(s, overflow_count);
+        return NULL;
+    }
 
-    if (samples > 0 && !s->timestamp_initialized) {
+    uint8_t samples = 0;
+    int64_t snapshot_us = esp_timer_get_time();
+    esp_err_t result = max30102_get_available_samples(&samples);
+    if (result != ESP_OK) {
+        print_i2c_warning_throttled("fifo_pointer_read_failed", result,
+                                    esp_timer_get_time(), &s->last_fifo_pointer_warning_time_us);
+        return NULL;
+    }
+    s->latest_fifo_available = samples;
+    if (!samples) {
+        // A lost power indication can leave sampling disabled and INT high.
+        // Count empty observations, never the absence of GPIO notifications.
+        if (!s->ppg_empty_since_us) {
+            s->ppg_empty_since_us = esp_timer_get_time();
+        } else if (snapshot_us - s->ppg_empty_since_us >= PPG_INACTIVITY_US) {
+            return "ppg_stream_inactive";
+        }
+        return NULL;
+    }
+    s->ppg_empty_since_us = 0;
+    if (fifo_at_risk(snapshot_us, samples)) {
+        recover_fifo_risk(s);
+        return NULL;
+    }
+
+    if (!s->timestamp_initialized) {
         /* Timestamp the oldest queued sample, not the instant it is read.
          * FIFO depth was just observed; no serial output intervenes. */
         s->next_sample_timestamp_us = ppg_clock_oldest_us(esp_timer_get_time(), samples);
@@ -154,7 +182,7 @@ static void drain_ppg(acquisition_state_t *s)
                " timestamp_us=%" PRId64 "\n",
                (s->sample_seq == 0) ? "initial" : "resync_after_overflow",
                s->sample_seq, s->next_sample_timestamp_us);
-    } else if (samples > 0 && s->timestamp_initialized) {
+    } else {
         int64_t read_time_us = esp_timer_get_time();
         int64_t expected_latest_timestamp_us =
             s->next_sample_timestamp_us + ((int64_t)(samples - 1) * MAX30102_SAMPLE_PERIOD_US);
@@ -201,6 +229,23 @@ static void drain_ppg(acquisition_state_t *s)
         uint32_t ir = 0;
 
         if (max30102_read_fifo_sample(&red, &ir) == ESP_OK) {
+            // Include preemption and the transaction itself. Do not publish
+            // this sample if its pop could have erased evidence of loss.
+            if (fifo_at_risk(snapshot_us, samples)) {
+                recover_fifo_risk(s);
+                return NULL;
+            }
+            // A brownout between the pointer snapshot and FIFO_DATA can
+            // yield a successful but stale read. The enable bit resets to
+            // zero and stays there even if FIFO_DATA cleared the latch.
+            result = max30102_verify_ppg_ready();
+            if (result == ESP_ERR_INVALID_RESPONSE) {
+                return "ppg_interrupt_config_lost";
+            }
+            if (result != ESP_OK) {
+                reset_untrusted_fifo(s, "ppg_sample_verify_failed");
+                return NULL;
+            }
 
 #if DEBUG_SIGNAL_QUALITY
             if (ir < ir_min) {
@@ -237,20 +282,91 @@ static void drain_ppg(acquisition_state_t *s)
             // unknown, so do not publish it or any remaining queued samples.
             // Mark the discontinuity now; the sticky pipeline reset flag
             // survives a full message buffer until a resumed sample posts.
-            pipeline_reset_ppg();
-            s->timestamp_initialized = false;
-            s->latest_fifo_available = 0;
-            s->ppg_reset_pending = true;
-            esp_err_t reset_result = ppg_attempt_fifo_reset(s);
-            pipeline_status("# warning event=ppg_fifo_read_recovery action=%s i2c_errors=%" PRIu32 "\n",
-                            s->ppg_reset_pending ? "fifo_reset_failed" : "fifo_reset",
-                            max30102_get_i2c_error_count());
-            (void)reset_result;
+            reset_untrusted_fifo(s, "ppg_fifo_read_recovery");
             break;
         }
 
         samples--;
     }
+    return NULL;
+}
+
+// PWR_RDY means the device lost its register configuration. Split the same
+// reset and configuration used at boot across wakes so IMU service continues.
+static void service_ppg(acquisition_state_t *s, bool startup)
+{
+    static enum { STREAMING, RESET_REQUIRED, CONFIGURE } phase;
+    static int64_t next_attempt_us;
+    static int64_t last_ack_warning_us;
+    static bool verify_configuration;
+    bool power_ready = false;
+    esp_err_t result;
+
+    if (phase == STREAMING) {
+        // Startup already acknowledged the latch before starting the pipeline.
+        result = startup ? ESP_OK : max30102_ack_interrupt(&power_ready);
+        if (result != ESP_OK) {
+            // The failed read may already have cleared PWR_RDY.
+            verify_configuration = true;
+            print_i2c_warning_throttled("ppg_interrupt_ack_failed", result,
+                                        esp_timer_get_time(), &last_ack_warning_us);
+        }
+        const char *cause = power_ready ? "ppg_power_ready" : NULL;
+        if (verify_configuration && !power_ready) {
+            result = max30102_verify_configuration();
+            if (result != ESP_OK && result != ESP_ERR_INVALID_RESPONSE) {
+                return;
+            }
+            if (result == ESP_ERR_INVALID_RESPONSE) {
+                cause = "ppg_interrupt_config_lost";
+            }
+        }
+        verify_configuration = false;
+        if (!cause) {
+            cause = drain_ppg(s);
+        }
+        if (!cause) {
+            return;
+        }
+        invalidate_ppg(s);
+        phase = RESET_REQUIRED;
+        pipeline_status("# warning event=%s sample_seq=%" PRIu64 " action=reinitialize\n",
+                        cause, s->sample_seq);
+    }
+
+    if (esp_timer_get_time() < next_attempt_us) {
+        return;
+    }
+    if (phase == RESET_REQUIRED) {
+        result = max30102_begin_reset();
+        if (result == ESP_OK) {
+            phase = CONFIGURE;
+            next_attempt_us = esp_timer_get_time() + MAX30102_RESET_WAIT_MS * 1000;
+            return;
+        }
+    } else {
+        result = max30102_configure_after_reset();
+        if (result == ESP_OK) {
+            result = max30102_enable_ppg_ready();
+        }
+        if (result == ESP_OK) {
+            // Full initialization includes all three FIFO reset writes.
+            s->ppg_reset_pending = false;
+            if (s->pending_overflow) {
+                finish_overflow(s);
+            } else {
+                s->timestamp_resync_count++;
+            }
+            phase = STREAMING;
+            pipeline_status("# warning event=ppg_power_recovery action=reinitialized"
+                            " sample_seq=%" PRIu64 " timestamp_cursor=fresh\n", s->sample_seq);
+            return;
+        }
+    }
+    phase = RESET_REQUIRED;
+    next_attempt_us = esp_timer_get_time() + PPG_REINIT_RETRY_MS * 1000;
+    pipeline_status("# warning event=ppg_power_recovery_failed error=%s action=retry\n",
+                    esp_err_to_name(result));
 }
 
 static void drain_imu(acquisition_state_t *s)
@@ -375,9 +491,30 @@ static void report_health(acquisition_state_t *s, int64_t now)
     s->last_stats_time_us = now;
 }
 
-static void acquisition_task(void *arg)
+static void wait_for_data(acquisition_state_t *s)
 {
-    acquisition_state_t *s = arg;
+    // A missed falling edge can leave INT asserted. Give it one immediate
+    // pass, then bound retries on a stuck-low pin or a failing I2C bus.
+    static bool retried_low;
+    const bool recheck = !retried_low && gpio_get_level(CONFIG_MAX30102_INT_GPIO) == 0;
+    const TickType_t timeout = pdMS_TO_TICKS(ACQUISITION_TIMEOUT_MS);
+    uint32_t pending = ulTaskNotifyTake(pdTRUE, recheck ? 0 : (timeout ? timeout : 1));
+    retried_low = recheck && pending == 0;
+    if (pending) {
+        s->interrupt_wakeups++;
+        s->coalesced_notifications += pending - 1;
+    } else if (recheck) {
+        s->level_rechecks++;
+    } else {
+        s->timeout_wakeups++;
+    }
+}
+
+void acquisition_run(bool imu_enabled)
+{
+    static acquisition_state_t state;
+    acquisition_state_t *s = &state;
+    s->imu_enabled = imu_enabled;
     s->last_stats_time_us = esp_timer_get_time();
     s->last_emitted_timestamp_us = -1;
     s->last_emitted_imu_timestamp_us = -1;
@@ -389,14 +526,15 @@ static void acquisition_task(void *arg)
     int64_t next_quality_status_ms = (esp_timer_get_time() / 1000) + SIGNAL_QUALITY_STATUS_PERIOD_MS;
 #endif
 
-    const TickType_t delay = pdMS_TO_TICKS(SENSOR_POLL_DELAY_MS);
+    // Startup acknowledged the latch. Always inspect both FIFOs once, even
+    // if INT was already low when the handler was installed.
     while (true) {
         int64_t start = esp_timer_get_time();
         if (previous_start && start - previous_start > s->max_poll_gap_us) {
             s->max_poll_gap_us = start - previous_start;
         }
+        service_ppg(s, previous_start == 0);
         previous_start = start;
-        drain_ppg(s);
         if (s->imu_enabled) {
             drain_imu(s);
         } else {
@@ -443,13 +581,6 @@ static void acquisition_task(void *arg)
         if (end - s->last_stats_time_us >= ACQUISITION_STATS_PERIOD_MS * 1000) {
             report_health(s, end);
         }
-        vTaskDelay(delay ? delay : 1);
+        wait_for_data(s);
     }
-}
-
-bool acquisition_start(bool imu_enabled)
-{
-    state.imu_enabled = imu_enabled;
-    return xTaskCreate(acquisition_task, "acquisition", 6144, &state,
-                       tskIDLE_PRIORITY + 4, NULL) == pdPASS;
 }

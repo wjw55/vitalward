@@ -1,8 +1,34 @@
 # FreeRTOS validation and engineering review
 
-19 December 2026 · ESP32-S3 · feature/freertos-architecture
+## PPG_RDY hardware follow-up · deferred
 
-## Decision
+For the software review of `feature/ppg-ready-acquisition`, track the INT wire
+and physical validation separately. The proposed input remains GPIO1 (XIAO D0).
+**Hardware validation is pending.** The earlier bench results below predate
+interrupt-driven acquisition. Keep the existing flashed firmware in place
+until a separate bench session.
+
+The host test `test_unwired_recovers_both_fifos_without_claiming_interrupts`
+exercises the bounded timeout with INT disconnected. In a separate ten-minute
+simulation of firmware commit `8331520`, the unwired run delivered all 59,811
+scripted PPG samples and 60,982 IMU samples with zero interrupt wakeups.
+A second simulation injected a silent sensor reset. PPG resumed after one
+reinitialization and the IMU sample count stayed at 60,982.
+
+### Bench checklist
+
+- [ ] Confirm D0 is free and verify the breakout's INT pull-up and idle voltage.
+- [ ] Run the [unwired control and connected checks](operating_reference.md#wiring)
+      with power off for wiring changes. Record the firmware commit and actual pin.
+- [ ] Save the INT edge trace and changes in `interrupt_wakeups`, `timeout_wakeups`
+      and `level_rechecks`. Confirm that interrupts drive acquisition when wired.
+- [ ] Compare PPG and IMU rates, sequence gaps, FIFO resets, clock errors and
+      transport drops in both runs. Record the results here before claiming
+      physical interrupt validation.
+
+## Earlier FreeRTOS decision
+
+19 December 2026 · ESP32-S3 · feature/freertos-architecture
 
 The V2 bench results support merging for the tested personal-project workload once a clean feature build confirms the tracked configuration. The original CI review had no board access. The subsequent Windows bench runs below cover the feature worktree at 68fa951 with local configuration changes. The summaries do not identify the flashed binary by hash or include a paired main run.
 
@@ -57,14 +83,16 @@ These identify the CI outputs only. A fresh build can embed different metadata.
 
 ### Host fault injection
 
+The interrupt-driven tests compile the production MAX30102 driver against a simulated I²C register bus. They inject overflow after a 31-entry pointer snapshot, loss during a pop that clears the counter, and a failed final FIFO reset write. Safe batches of 31, 30 and 29 samples exercise the previous false reset boundaries. Power-reset cases cover startup before enable and at final acknowledgement, resets between pointer and data reads, loss of the latch during a batch, silent inactivity, failed re-enable and a failed acknowledgement. Assertions check restored settings, fresh timestamps, the HR filter restart, continuous IMU service and resumed interrupt wakes. These scenarios still require physical validation.
+
 [Fixture](../tools/tests/firmware/test_pipeline.c) substitutes a virtual clock, task creation, cooperative execution, bounded byte storage, sensor transactions and transport sinks. [Assertions](../tools/tests/test_firmware_pipeline.py) use the existing Python parsers. Each process first forces buffer and worker-creation failure, then starts normally. This exercises application policy. It does not simulate SMP, real transaction latency, a radio, USB blocking or the FreeRTOS kernel.
 
-| Scenario, 510 virtual polls | Observed result |
+| Scenario, 510 virtual service passes | Observed result |
 | --- | --- |
 | Healthy, first PPG batch of three | 512 PPG and 510 IMU rows. First PPG times 980, 990, 1000 ms. Exact 10 ms virtual spacing and zero input drops |
 | Hold consumer for 3 virtual seconds | Producer still read 512 and 510. Delivered 283 and 280. Counted 229 PPG and 230 IMU drops. Each gap matched its counter, both resumed through the last sequence, no status drops. First motion report after the gap was calibrating |
 | Overflow and I²C faults | 508 and 509 rows. Three injected PPG I²C failures, overflow count 3, one IMU overflow. First resynchronized rows at 1030 ms |
-| First reset attempt fails on both devices | Both reset operations retried before draining. One recovery counted per event. IMU resumed at 1040 ms and PPG at 1050 ms after additional injected faults |
+| First reset attempt fails on both devices | Both reset operations retried before draining. IMU resumed at 1040 ms. The failed PPG read at 1050 ms triggered another reset and PPG resumed at 1060 ms |
 | No IMU | 512 PPG rows, no IMU rows, explicit imu_unavailable reports |
 
 The fixture uses a 48-byte sample including host length overhead. Its worker is re-entered on each drain, so worker-local timing maxima and dummy stack/heap readings are meaningless here. Neither the virtual rate nor the precise drop counts predict board performance.

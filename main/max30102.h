@@ -7,6 +7,8 @@
 #include "esp_err.h"
 
 #define MAX30102_SAMPLE_RATE_HZ 100
+#define MAX30102_FIFO_DEPTH 32
+#define MAX30102_RESET_WAIT_MS 100
 #define MAX30102_SAMPLE_PERIOD_MS (1000 / MAX30102_SAMPLE_RATE_HZ)
 #define MAX30102_SAMPLE_PERIOD_US (1000000 / MAX30102_SAMPLE_RATE_HZ)
 #define MAX30102_FINGER_IR_THRESHOLD 50000
@@ -14,6 +16,12 @@
 
 bool max30102_is_connected(void);
 esp_err_t max30102_init(void);
+esp_err_t max30102_begin_reset(void);
+esp_err_t max30102_configure_after_reset(void);
+esp_err_t max30102_ack_interrupt(bool *power_ready);
+esp_err_t max30102_enable_ppg_ready(void);
+esp_err_t max30102_verify_configuration(void);
+esp_err_t max30102_verify_ppg_ready(void);
 esp_err_t max30102_get_available_samples(uint8_t *samples);
 esp_err_t max30102_read_overflow_count(uint8_t *overflow_count);
 esp_err_t max30102_reset_fifo(void);
