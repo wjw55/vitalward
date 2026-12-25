@@ -6,7 +6,7 @@ Detailed wiring, firmware, collection and viewer instructions retained from the 
 Synchronized raw PPG and motion acquisition firmware for an ESP32-S3, MAX30102, and optional ADXL345. The validated path uses the ADXL345 as a signal-quality flag; a separate offline research path tests whether its features improve BP estimates during non-severe motion.
 
 For the separate, offline-only IMU-informed BP development path, see
-[motion-aware BP development](motion_bp_pipeline.md). This experimental path
+[motion-aware BP development](archive/motion_bp_pipeline.md). This experimental path
 does not enable live BP during movement or change the stationary baseline.
 
 The current development firmware includes [PPG timestamp tracking](ppg_timestamp_tracking.md).
@@ -361,7 +361,7 @@ Both commands save per-band balanced accuracy, usable recall, unusable recall, a
 
 ### PPG-only versus PPG+IMU BP comparison (Stage 2)
 
-The separate `tools\experiments\motion_bp_pipeline.py` path now uses the same Stage 1 motion bands and compares fixed Ridge regressors using PPG-only, PPG plus motion intensity, and PPG plus the full IMU/cross-modal feature set. It reports SBP/DBP error on identical commonly accepted windows and accepted unique-time coverage for every band. Severe-motion windows always remain unavailable. See [the motion-aware BP protocol](motion_bp_pipeline.md) for audit, extraction, split and evaluation commands.
+The separate `tools\experiments\motion_bp_pipeline.py` path now uses the same Stage 1 motion bands and compares fixed Ridge regressors using PPG-only, PPG plus motion intensity, and PPG plus the full IMU/cross-modal feature set. It reports SBP/DBP error on identical commonly accepted windows and accepted unique-time coverage for every band. Severe-motion windows always remain unavailable. See [the motion-aware BP protocol](archive/motion_bp_pipeline.md) for audit, extraction, split and evaluation commands.
 
 This is software readiness, not a motion-BP result. The current Omron-after-recording labels cannot truthfully label individual movement windows, so numeric comparison requires synchronized, independently reviewed continuous BP reference data. The firmware, stationary model and live viewers remain unchanged.
 
@@ -577,7 +577,7 @@ A separate Graphene adapter compares 20-, 30-, 60- and approximately 85-second P
   --output-dir data\processed\graphene_ppg_bp\run_001
 ```
 
-This is source-domain research only. It can guide the local recovery experiment but cannot validate upper-arm or motion-compensated BP. See [docs/graphene_ppg_bp.md](graphene_ppg_bp.md).
+This is source-domain research only. It can guide the local recovery experiment but cannot validate upper-arm or motion-compensated BP. See [docs/archive/graphene_ppg_bp.md](archive/graphene_ppg_bp.md).
 
 ## Experimental PC BP Viewer
 
@@ -677,7 +677,7 @@ compares the unchanged strict occasion gate with a separate gap-tolerant policy.
 The feasibility policy can retain unaffected windows around one brief synchronized
 PPG/IMU interruption and excludes the planned recovery-trial movement block. It
 never bridges a gap and does not alter training, saved models, firmware or the live
-viewer. See [docs/bp_recovery_comparison.md](bp_recovery_comparison.md#separate-gap-tolerant-feasibility-policy).
+viewer. See [docs/archive/bp_recovery_comparison.md](archive/bp_recovery_comparison.md#separate-gap-tolerant-feasibility-policy).
 The companion `tools/evaluate_bp_feasibility_models.py` command performs an
 evaluation-only leave-one-participant-out comparison against zero-change and does
 not save a deployable model. It can also compare AH-only, AH plus all compatible

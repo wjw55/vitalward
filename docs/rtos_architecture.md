@@ -1,6 +1,6 @@
 # VitalWard V2 · reading and debugging the firmware
 
-Start with the [baseline and design rationale](rtos_design.md). See the [validation report](rtos_validation.md) for which claims have test evidence. The easiest way to learn this system is to trace one sequence number, then deliberately lose one in the host fixture.
+Follow a sample from the sensor FIFO to the transport worker. See the [validation report](rtos_validation.md) for test evidence and pending hardware checks. The [original design review](archive/rtos_design.md) records the earlier architecture and proposed changes.
 
 ## 1. Walk through boot
 

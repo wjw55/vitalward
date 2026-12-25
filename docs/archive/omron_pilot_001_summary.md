@@ -49,7 +49,7 @@ Usable trials:
 - Trial filenames included subject, session, and trial ID, so recordings did not overwrite each other.
 - Each trial produced a raw CSV and matching metadata JSON.
 - Sequence numbers showed no missing samples across all six trials.
-- The analyzer produced a session summary and IR peak diagnostic plots.
+- Saved IR peak plots are available for [Omron 002](omron_pilot_001_plots/omron_002_ir_peaks.png), [Omron 004](omron_pilot_001_plots/omron_004_ir_peaks.png) and [Omron 006](omron_pilot_001_plots/omron_006_ir_peaks.png).
 - PPG-derived HR was close to Omron cuff HR for the clean pilot candidates:
   - `omron_002`: 2.97 bpm error
   - `omron_004`: 1.77 bpm error

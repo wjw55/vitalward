@@ -9,10 +9,10 @@ Run from the project root, using the existing paths:
 | Entry point | Purpose | Guide |
 | --- | --- | --- |
 | `tools/experiments/calibrate_motion.py` | Original rolling-RMS still/moving calibration | [Project protocol](../../README.md) |
-| `tools/experiments/compare_bp_recovery.py` | Shorter-window recovery comparison | [Recovery comparison](../../docs/bp_recovery_comparison.md) |
-| `tools/experiments/graphene_ppg_bp.py` | Public PPG/Finapres source-domain comparison | [Graphene experiment](../../docs/graphene_ppg_bp.md) |
-| `tools/experiments/motion_feasibility.py` | Offline waveform/motion feasibility review | [Motion feasibility](../../docs/motion_feasibility.md) |
-| `tools/experiments/motion_bp_pipeline.py` | Offline PPG versus PPG+IMU model comparison | [Motion BP pipeline](../../docs/motion_bp_pipeline.md) |
+| `tools/experiments/compare_bp_recovery.py` | Shorter-window recovery comparison | [Recovery comparison](../../docs/archive/bp_recovery_comparison.md) |
+| `tools/experiments/graphene_ppg_bp.py` | Public PPG/Finapres source-domain comparison | [Graphene experiment](../../docs/archive/graphene_ppg_bp.md) |
+| `tools/experiments/motion_feasibility.py` | Offline waveform/motion feasibility review | [Motion feasibility](../../docs/archive/motion_feasibility.md) |
+| `tools/experiments/motion_bp_pipeline.py` | Offline PPG versus PPG+IMU model comparison | [Motion BP pipeline](../../docs/archive/motion_bp_pipeline.md) |
 
 `motion_bp.py` is shared implementation for the motion-BP experiment, not an
 additional everyday command. The five experiments comprise six Python
@@ -27,5 +27,5 @@ active shared code into this directory just because it originated in research.
 `compare_pulse_detectors.py` is a separate, offline-only comparison of the existing
 upper-arm pulse detector and an autocorrelation-guided candidate. It is not a
 sixth completed experiment or a replacement live algorithm. See the
-[comparison guide](../../docs/pulse_detector_comparison.md). Generated comparisons
+[comparison guide](../../docs/archive/pulse_detector_comparison.md). Generated comparisons
 remain local; no BP model is fitted or changed.
