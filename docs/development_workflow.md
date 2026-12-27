@@ -29,9 +29,16 @@ existing commands unless the task explicitly requires a migration. Run the full
 regression suite before committing:
 
 ```powershell
-& 'C:\wjw\Anaconda\python.exe' -m unittest discover -s tools\tests -p 'test_*.py'
+python -m unittest discover -s tools/tests -p 'test_*.py'
+node tools/tests/test_dashboard_canvas.cjs
 git diff --check
 ```
+
+Use a shell with GCC or MSVC on the path to include the host firmware tests.
+The [GitHub Actions workflow](../.github/workflows/freertos.yml) builds the
+ESP32-S3 firmware and runs the host and dashboard tests on pull requests
+targeting `main` and pushes to `main`. It also retains the original push
+check on `feature/freertos-architecture`.
 
 Keep Python source files in LF format, as enforced by `.gitattributes` even on
 Windows. Frozen BP research packages fingerprint exact processing-source bytes;
