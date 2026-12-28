@@ -106,11 +106,22 @@
       </article>
     </section>
 
+    <section id="acquisition" class="panel acquisition" aria-label="Acquisition health">
+      <div>
+        <div class="card-header">ACQUISITION</div>
+        <strong id="wake-source" role="status">Waiting for connection</strong>
+      </div>
+      <div><span>Interrupt wakeups</span><strong id="irq-rate">--</strong></div>
+      <div><span>Timeout wakeups</span><strong id="timeout-rate">--</strong></div>
+    </section>
+
     <details class="panel technical">
       <summary>Technical health and model details</summary>
       <div class="technical-grid">
         <div><h3>Session</h3><dl id="session-details"></dl></div>
         <div><h3>Sensor health</h3><dl id="sensor-health"></dl></div>
+        <div><h3>Acquisition totals</h3><dl id="wake-totals"></dl></div>
+        <div><h3>Dropped records</h3><dl id="drop-totals"></dl></div>
         <div><h3>BLE telemetry</h3><dl id="ble-health"></dl></div>
         <div><h3>Recent warnings</h3><ul id="warnings"><li>None</li></ul></div>
       </div>

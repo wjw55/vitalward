@@ -15,7 +15,9 @@ from typing import Callable
 
 import numpy as np
 
+from acquisition_health import AcquisitionHealth, AcquisitionSnapshot
 from bp_core.inference import BPInferenceResult, BPModelBundle, predict_frame
+from collect_ppg import parse_firmware_status_line
 from line_transport import LineTransportError, create_line_source
 from motion_quality_shadow import MotionQualityShadowState, maybe_score_shadow
 from view_live_bp import (
@@ -84,6 +86,7 @@ class PresentationSnapshot:
     warnings: tuple[str, ...]
     waveform_x_s: tuple[float, ...]
     waveform_ir: tuple[float, ...]
+    acquisition: AcquisitionSnapshot = AcquisitionSnapshot()
 
 
 def _number(value: object) -> float | None:
@@ -126,6 +129,7 @@ class LiveBPPresentationEngine:
         started_at: float,
         predictor: Callable[[BPModelBundle, object, dict], BPInferenceResult] = predict_frame,
     ):
+        self.acquisition = AcquisitionHealth()
         self.context = context
         self.predictor = predictor
         self.state = BPViewerState(started_at=started_at)
@@ -136,6 +140,8 @@ class LiveBPPresentationEngine:
 
     def set_connected(self, connected: bool) -> None:
         state = self.state
+        if connected != state.transport_connected:
+            self.acquisition = AcquisitionHealth()
         if not connected and state.transport_connected:
             state.transport_connected = False
             state.last_validated_bp = None
@@ -156,6 +162,10 @@ class LiveBPPresentationEngine:
         line = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
         try:
             update_state_from_line(self.state, line, now)
+            if self.state.transport_connected and line.lstrip().startswith("#"):
+                status = parse_firmware_status_line(line)
+                if status is not None:
+                    self.acquisition.observe(*status, now)
         except (ValueError, TypeError, KeyError, IndexError):
             self.state.warnings.append("Malformed telemetry line ignored")
 
@@ -237,6 +247,7 @@ class LiveBPPresentationEngine:
             warnings=tuple(state.warnings),
             waveform_x_s=x_s,
             waveform_ir=ir,
+            acquisition=self.acquisition.snapshot(now),
         )
 
 

@@ -259,6 +259,9 @@ class DashboardSessionController:
     def state(self) -> dict[str, Any]:
         with self._lock:
             snapshot = asdict(self._snapshot) if self._snapshot is not None else None
+            if snapshot is not None:
+                # A worker stall must not turn a cached report into a fresh one.
+                snapshot["acquisition"] = self._snapshot.acquisition.dashboard_data(self._clock())
             return {
                 "revision": self._revision,
                 "connection_state": self._connection_state,

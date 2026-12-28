@@ -52,6 +52,66 @@ function checkSize(resize, canvas, height, ratio) {
 }
 
 const cases = {
+  acquisition() {
+    const html = fs.readFileSync(path.join(assets, "index.html"), "utf8");
+    const elements = {};
+    const $ = id => {
+      assert.ok(html.includes('id="' + id + '"'), id);
+      return elements[id] ||= {dataset: {}, replaceChildren() { this.values = {}; }};
+    };
+    const functions = source.match(/^function formatNumber.*$/m)[0] + "\n" +
+      source.match(/^function renderAcquisition\(.*?^\}/ms)[0];
+    const render = vm.runInNewContext(functions + "\nrenderAcquisition", {
+      $, addDefinition(list, label, value) { list.values[label] = value; },
+    });
+    render(true, {source: "timeout", interrupt_hz: 0, timeout_hz: 50,
+      interrupt_wakeups: 600, ppg_drops: 0});
+    assert.match($("wake-source").textContent, /no interrupt activity/i);
+    assert.equal($("irq-rate").textContent, "0.0 /s");
+    assert.equal($("timeout-rate").textContent, "50.0 /s");
+    assert.equal($("wake-totals").values["Interrupt wakeups"], 600);
+    assert.equal($("drop-totals").values.PPG, 0);
+    render(true, {source: "timeout", rate_clock: "receipt", interrupt_hz: 0, timeout_hz: 50});
+    assert.equal($("irq-rate").textContent, "Estimated 0.0 /s");
+    assert.equal($("timeout-rate").textContent, "Estimated 50.0 /s");
+    render(true, {source: "interrupt", rate_clock: "device", interrupt_hz: 100});
+    assert.equal($("irq-rate").textContent, "100.0 /s");
+    render(true, {source: "unreliable"});
+    assert.match($("wake-source").textContent, /rates unavailable/i);
+    assert.equal($("irq-rate").textContent, "--");
+    render(true, {source: "buffered"});
+    assert.match($("wake-source").textContent, /buffered/i);
+    assert.equal($("timeout-rate").textContent, "--");
+    render(true, {source: "mixed"});
+    assert.match($("wake-source").textContent, /interrupt and timeout/i);
+    render(true, {source: "stale"});
+    assert.equal($("irq-rate").textContent, "--");
+    render(false, {source: "interrupt", interrupt_hz: 100});
+    assert.equal($("acquisition").dataset.source, "offline");
+    assert.equal($("irq-rate").textContent, "--");
+    render(true, null);
+    assert.equal($("acquisition").dataset.source, "unavailable");
+    // Let the stream freeze without a disconnect or another render.
+    const timers = new Map();
+    const update = vm.runInNewContext(
+      source.match(/^let acquisitionTimers.*?^\}/ms)[0] + "\nupdateAcquisition",
+      {renderAcquisition: render,
+       setTimeout(fn, ms) { timers.set(ms, fn); return ms; },
+       clearTimeout(ms) { timers.delete(ms); }},
+    );
+    update(true, {source: "interrupt", interrupt_hz: 100, ppg_drops: 4, usb_drops: 2,
+      expires_in_ms: {acquisition_stats: 1000, rtos_stats: 2000, transport_stats: 3000}});
+    timers.get(1000)();
+    assert.equal($("acquisition").dataset.source, "stale");
+    assert.equal($("irq-rate").textContent, "--");
+    assert.equal($("drop-totals").values.PPG, 4);
+    timers.get(2000)();
+    assert.equal($("drop-totals").values.PPG, null);
+    assert.equal($("drop-totals").values.USB, 2);
+    update(false);
+    assert.equal(timers.size, 0);
+    assert.equal($("acquisition").dataset.source, "offline");
+  },
   repeated() {
     for (const ratio of [1, 1.25, 1.5, 2, 3]) {
       for (const height of [220, 250]) {

@@ -55,6 +55,7 @@ class FirmwareTests(unittest.TestCase):
         wake = dict(events)["acquisition_stats"]
         self.assertEqual(wake["interrupt_wakeups"], 498)
         self.assertEqual(wake["timeout_wakeups"], 0)
+        self.assertGreaterEqual(wake["report_us"], 5_000_000)
 
     def test_unwired_recovers_both_fifos_without_claiming_interrupts(self):
         ppg, imu, events = self.replay("unwired")

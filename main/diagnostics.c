@@ -72,8 +72,8 @@ void diagnostics_report(const acquisition_state_t *s)
     }
     telemetry_printf("# acquisition_stats interrupt_wakeups=%" PRIu32
                      " timeout_wakeups=%" PRIu32 " level_rechecks=%" PRIu32
-                     " coalesced_notifications=%" PRIu32 "\n",
+                     " coalesced_notifications=%" PRIu32 " report_us=%" PRId64 "\n",
                      s->interrupt_wakeups, s->timeout_wakeups, s->level_rechecks,
-                     s->coalesced_notifications);
+                     s->coalesced_notifications, s->stats_now_us);
     telemetry_print_ble_stats();
 }

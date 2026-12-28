@@ -24,6 +24,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from acquisition_health import AcquisitionHealth, COUNTERS
 from motion_study_protocol import (
     MOTION_PROTOCOLS,
     MotionProtocolRun,
@@ -742,6 +743,7 @@ def parse_firmware_status_line(line: str) -> tuple[str, dict] | None:
 
 def create_firmware_diagnostics() -> dict:
     return {
+        "acquisition": AcquisitionHealth(recording=True),
         "latest_stats": {},
         "latest_imu_stats": {},
         "latest_hr": {},
@@ -754,12 +756,18 @@ def create_firmware_diagnostics() -> dict:
     }
 
 
-def update_firmware_diagnostics(diagnostics: dict, parsed_status: tuple[str, dict] | None) -> None:
+def update_firmware_diagnostics(
+    diagnostics: dict, parsed_status: tuple[str, dict] | None, *, elapsed_s: float = 0.0
+) -> None:
     if parsed_status is None:
         return
 
     status_type, fields = parsed_status
     metadata_fields = diagnostics["metadata_fields"]
+
+    if status_type in COUNTERS:
+        diagnostics["acquisition"].observe(status_type, fields, elapsed_s)
+        return
 
     if status_type == "stats":
         diagnostics["latest_stats"] = fields
@@ -1383,6 +1391,7 @@ def build_metadata(
     imu_csv_path: Path | None = None,
     live_hr_csv_path: Path | None = None,
     live_hr_records: list[dict] | None = None,
+    recording_elapsed_s: float | None = None,
 ) -> dict:
     firmware_diagnostics = firmware_diagnostics or create_firmware_diagnostics()
     imu_summary = imu_summary or {
@@ -1536,6 +1545,7 @@ def build_metadata(
     }
 
     metadata.update(firmware_metadata)
+    metadata.update(firmware_diagnostics["acquisition"].metadata(recording_elapsed_s))
     metadata["firmware_latest_stats"] = firmware_diagnostics["latest_stats"] or None
     metadata["imu_firmware_latest_stats"] = firmware_diagnostics["latest_imu_stats"] or None
     metadata["firmware_latest_ble_stats"] = firmware_diagnostics["latest_ble_stats"] or None
@@ -1706,6 +1716,8 @@ def main() -> int:
                     print(f"ERROR: {exc}\nNo trial files or labels were saved.", file=sys.stderr)
                     return 1
                 firmware_diagnostics = precheck_outcome.diagnostics
+                # Precheck is outside the saved trial, even on the same connection.
+                firmware_diagnostics["acquisition"] = AcquisitionHealth(recording=True)
 
             recording_start = datetime.now().astimezone()
             recording_start_monotonic = time.monotonic()
@@ -1783,7 +1795,9 @@ def main() -> int:
                 elif live_bp_viewer is not None and live_state is not None:
                     live_bp_viewer.update_state_from_line(live_state, line, now)
                 parsed_status = parse_firmware_status_line(line)
-                update_firmware_diagnostics(firmware_diagnostics, parsed_status)
+                update_firmware_diagnostics(
+                    firmware_diagnostics, parsed_status, elapsed_s=now - recording_start_monotonic
+                )
                 if (
                     motion_quality_shadow_state is not None
                     and live_bp_viewer is None
@@ -1887,6 +1901,9 @@ def main() -> int:
         )
         return 1
 
+    # Freeze ages before generating plots or waiting for cuff entry.
+    recording_elapsed_s = (time.monotonic() - recording_start_monotonic
+                           if "recording_start_monotonic" in locals() else None)
     transport_metadata = source.metadata
     args.transport_device_name = transport_metadata.device_name
     args.transport_device_address = transport_metadata.device_address
@@ -1950,6 +1967,7 @@ def main() -> int:
         imu_csv_path,
         live_hr_csv_path if live_viewer is not None else None,
         live_hr_records,
+        recording_elapsed_s=recording_elapsed_s,
     )
     if precheck_outcome is not None:
         metadata["precheck"] = precheck_outcome.metadata

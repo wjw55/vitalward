@@ -333,6 +333,125 @@ class MetadataTests(unittest.TestCase):
         self.assertIsNone(metadata["cuff_reading_time_s"])
         self.assertEqual(metadata["notes"], "Stable PPG-only check")
 
+    def test_trial_metadata_keeps_wakeup_timeline_and_device_drop_counters(self):
+        diagnostics = create_firmware_diagnostics()
+        for elapsed, line in [
+            (1.5, "# acquisition_stats interrupt_wakeups=900 timeout_wakeups=50 "
+                  "level_rechecks=1 coalesced_notifications=3"),
+            (6.5, "# acquisition_stats interrupt_wakeups=900 timeout_wakeups=300 "
+                  "level_rechecks=2 coalesced_notifications=3"),
+            (6.6, "# rtos_stats ppg_drops=0 imu_drops=1 status_drops=0"),
+            (6.7, "# transport_stats usb_ready=1 usb_drops=2"),
+            (7.0, "# acquisition_stats interrupt_wakeups=0"),
+        ]:
+            update_firmware_diagnostics(diagnostics, parse_firmware_status_line(line), elapsed_s=elapsed)
+        metadata = build_metadata(
+            make_args(), make_summary(), datetime.now(timezone.utc), interrupted=True,
+            ignored_lines=0, zoom_start_s=0.0, zoom_end_s=7.0, firmware_diagnostics=diagnostics,
+        )
+        saved = json.loads(json.dumps(metadata))
+        self.assertEqual(saved["firmware_latest_acquisition_stats"], {
+            "interrupt_wakeups": 900, "timeout_wakeups": 300,
+            "level_rechecks": 2, "coalesced_notifications": 3,
+        })
+        self.assertEqual(saved["firmware_latest_rtos_stats"]["imu_drops"], 1)
+        self.assertEqual(saved["firmware_latest_transport_stats"]["usb_drops"], 2)
+        first, last = saved["firmware_acquisition_updates"]
+        self.assertIsNone(first["interrupt_hz"])
+        self.assertEqual(last["elapsed_s"], 6.5)
+        self.assertEqual(last["source"], "timeout")
+        self.assertEqual(last["timeout_hz"], 50)
+
+    def test_drop_history_and_observed_counts_survive_restarts_and_gaps(self):
+        diagnostics = create_firmware_diagnostics()
+
+        def report(t, line):
+            update_firmware_diagnostics(diagnostics, parse_firmware_status_line(line), elapsed_s=t)
+
+        def drops(t, ppg, usb):
+            report(t, f"# rtos_stats ppg_drops={ppg} imu_drops=4 status_drops=1")
+            report(t, f"# transport_stats usb_drops={usb}")
+
+        wake = "# acquisition_stats interrupt_wakeups={} timeout_wakeups=0 level_rechecks=0 coalesced_notifications=0"
+        report(1, wake.format(500))
+        drops(1, 90, 20)
+        drops(6, 95, 23)
+        report(11, wake.format(1))
+        before = diagnostics["acquisition"].metadata()
+        self.assertIsNone(before["firmware_latest_rtos_stats"])
+        self.assertEqual(before["firmware_observed_drops"]["ppg_drops"], 5)
+        drops(11, 0, 0)
+        drops(16, 2, 1)
+        drops(21, 0, 1)  # Independent RTOS counter decrease.
+        drops(40, 12, 50)  # Unknown gap, no differences across it.
+        saved = json.loads(json.dumps(build_metadata(
+            make_args(), make_summary(), datetime.now(timezone.utc), True, 0, 0, 10,
+            firmware_diagnostics=diagnostics, recording_elapsed_s=61,
+        )))
+        self.assertEqual(saved["firmware_observed_drops"], {
+            "ppg_drops": 7, "imu_drops": 0, "status_drops": 0, "usb_drops": 4,
+        })
+        updates = saved["firmware_drop_updates"]
+        self.assertEqual(updates[2]["counters"]["ppg_drops"], 95)
+        self.assertEqual(updates[3]["delta"]["usb_drops"], 3)
+        self.assertIsNone(updates[4]["delta"])
+        self.assertEqual(updates[8]["unknown_interval"], "counter_reset")
+        self.assertEqual(updates[-1]["unknown_interval"], "gap")
+        self.assertEqual(saved["firmware_report_age_s"]["rtos_stats"], 21)
+        self.assertEqual(saved["firmware_latest_transport_stats"]["usb_drops"], 50)
+
+    def test_buffered_trial_keeps_history_and_distinguishes_receipt_and_device_ages(self):
+        diagnostics = create_firmware_diagnostics()
+        for t, device in [(5, 5), (10, 10), (35, 15), (35.1, 20)]:
+            update_firmware_diagnostics(diagnostics, parse_firmware_status_line(
+                f"# acquisition_stats interrupt_wakeups={device*100} timeout_wakeups=0 "
+                f"level_rechecks=0 coalesced_notifications=0 report_us={device*1_000_000}"
+            ), elapsed_s=t)
+        saved = json.loads(json.dumps(build_metadata(
+            make_args(), make_summary(), datetime.now(timezone.utc), True, 0, 0, 10,
+            firmware_diagnostics=diagnostics, recording_elapsed_s=36,
+        )))
+        self.assertEqual(saved["firmware_report_age_s"]["acquisition_stats"], 0.9)
+        self.assertEqual(saved["firmware_estimated_acquisition_age_s"], 16)
+        rows = saved["firmware_acquisition_updates"]
+        self.assertEqual([r["buffered"] for r in rows], [False, False, True, True])
+        self.assertEqual(rows[-1]["estimated_delay_s"], 15.1)
+        self.assertEqual(rows[-1]["interrupt_hz"], 100)
+        self.assertEqual(rows[-1]["interrupt_wakeups"], 2000)
+
+    def test_legacy_trial_rates_are_estimates_and_missing_reports_keep_raw_counts(self):
+        diagnostics = create_firmware_diagnostics()
+        for t, count in ((5, 0), (10, 500), (15, 1500)):
+            update_firmware_diagnostics(diagnostics, parse_firmware_status_line(
+                f"# acquisition_stats interrupt_wakeups={count} timeout_wakeups=0 "
+                "level_rechecks=0 coalesced_notifications=0"), elapsed_s=t)
+        saved = diagnostics["acquisition"].metadata(16)
+        self.assertIsNone(saved["firmware_estimated_acquisition_age_s"])
+        _, normal, missed = saved["firmware_acquisition_updates"]
+        self.assertEqual(normal["rate_clock"], "receipt")
+        self.assertIsNone(normal["buffered"])
+        self.assertEqual(missed["interrupt_wakeups"], 1500)
+        self.assertIsNone(missed["interrupt_hz"])
+        self.assertEqual(missed["source"], "unreliable")
+
+    def test_timing_evidence_in_trial_metadata(self):
+        diagnostics = create_firmware_diagnostics()
+        for when, irq, suffix in [
+            (8.9, 500, ""), (10, 1000, ""),
+            (15, 1500, " report_us=15000000"), (16.1, 2000, " report_us=20000000"),
+            (17, 2050, " report_us=20000000"), (18, 2100, " report_us=5000000"),
+        ]:
+            update_firmware_diagnostics(diagnostics, parse_firmware_status_line(
+                f"# acquisition_stats interrupt_wakeups={irq} timeout_wakeups=0 "
+                "level_rechecks=0 coalesced_notifications=0" + suffix), elapsed_s=when)
+        saved = diagnostics["acquisition"].metadata()
+        rows = saved["firmware_acquisition_updates"]
+        self.assertEqual([r["interrupt_hz"] for r in rows], [None, None, None, 100, None, None])
+        self.assertEqual(rows[3]["rate_clock"], "device")
+        self.assertEqual(rows[3]["report_us"], 20000000)
+        self.assertEqual(rows[-1]["source"], "reset")
+        self.assertIsNone(saved["firmware_observed_drops"]["ppg_drops"])
+
     def test_metadata_records_ble_transport_without_changing_signal_fields(self):
         diagnostics = create_firmware_diagnostics()
         update_firmware_diagnostics(
@@ -1249,6 +1368,8 @@ class RequiredStreamTimeoutTests(unittest.TestCase):
         metadata = json.loads((Path(self.temp.name) / 'TEST_silent_one_metadata.json').read_text())
         self.assertTrue(metadata['interrupted'])
         self.assertEqual(metadata['sample_count'], 0)
+        self.assertIsNone(metadata["firmware_latest_acquisition_stats"])
+        self.assertEqual(metadata["firmware_acquisition_updates"], [])
         self.assertEqual(metadata['imu_sample_count'], 0)
         self.assertIn('Required sensor stream absent: ppg, imu', output.getvalue())
 
