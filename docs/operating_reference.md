@@ -179,15 +179,24 @@ alone verifies the wiring. Physical validation is still pending.
 
 The first complete report establishes a baseline. The firmware appends
 `report_us` to `# acquisition_stats` when it captures the counters. Rates use
-elapsed device time between reports (5–12 seconds), so a burst of buffered
-messages cannot shorten that interval. For older firmware without timestamps,
-the monitor estimates rates only when reports arrive 4.5–5.5 seconds apart.
-This allows 10% jitter around the five-second period. Larger delays or missed
-reports can still affect estimates from older devices.
+elapsed device time between reports (5–12 seconds). To detect queued data,
+the monitor compares the PC and device clocks against the smallest offset
+seen on this connection since the last device clock restart. More than
+0.5 seconds of extra delay hides live activity until reports catch up.
+This relative estimate cannot detect a constant delay already present at
+startup. Reconnecting or restarting the device establishes a new reference.
+
+For older firmware without timestamps, **Estimated** marks rates based on
+PC receipt time. The monitor accepts intervals of 4.5–5.5 seconds with at
+most 550 combined interrupt and timeout wakeups, allowing 10% headroom at
+100 Hz. It withholds implausible estimates while retaining raw counts.
+Legacy reports cannot reliably distinguish buffering from a live stream.
 
 A counter decrease, clock restart or reconnect starts a new baseline. The
-monitor withholds rates for unreliable intervals. Wakeup, RTOS and USB reports
-expire independently 12 seconds after receipt, even if dashboard updates stop.
+monitor withholds rates for unreliable intervals. The 12-second expiry uses
+estimated measurement time for timestamped wakeups and receipt time otherwise.
+It still applies if dashboard updates stop. RTOS and USB drop totals received
+in a delayed batch stay hidden until replaced by fresh reports.
 Missing values display as `--`. Wakeups count task activations, not samples or
 GPIO edges.
 
@@ -197,14 +206,17 @@ Each trial's metadata JSON includes the following fields.
 - `firmware_acquisition_updates` with recording-relative `elapsed_s`, the four
   device counters, `source`, `interrupt_hz` and `timeout_hz` per complete report.
   `report_us` records the device timestamp when present. `rate_clock` identifies
-  device or receipt timing. Precheck observations are excluded. Rates and
+  device or receipt timing. Historical rates remain available for delayed
+  reports. Check `buffered` and `estimated_delay_s` before interpreting them as
+  live activity. Both are null for legacy reports. Precheck observations are excluded. Rates and
   `rate_clock` are null without a usable interval.
 - `firmware_latest_acquisition_stats`, `firmware_latest_rtos_stats` and
   `firmware_latest_transport_stats` with the last observed wakeup, pipeline drop
   and USB drop counters. These are cumulative device totals. A short trial or
   older firmware can yield null counters and an empty timeline.
-- `firmware_report_age_s` gives the age of each latest report when recording
-  ended. A null age means no current baseline was available.
+- `firmware_report_age_s` gives time since PC receipt at the end of recording.
+  `firmware_estimated_acquisition_age_s` adds the estimated buffering delay
+  to the wakeup report age. It is null without device timing.
 - `firmware_drop_updates` retains timed RTOS and USB counters across restarts.
   Each entry includes the interval delta or a null delta and an
   `unknown_interval` reason (baseline, counter reset or gap).

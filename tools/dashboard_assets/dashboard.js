@@ -152,6 +152,8 @@ function renderAcquisition(connected, health) {
     offline: "Waiting for connection",
     unavailable: "No acquisition report available",
     baseline: "Waiting for the next report",
+    buffered: "Buffered telemetry · waiting for live reports",
+    unreliable: "Legacy timing uncertain · rates unavailable",
     reset: "Counters restarted · waiting for the next report",
     stale: "Acquisition reports are stale",
     interrupt: "Interrupt wakeups only",
@@ -163,8 +165,12 @@ function renderAcquisition(connected, health) {
   const source = connected ? (report?.source || "unavailable") : "offline";
   $("acquisition").dataset.source = source;
   $("wake-source").textContent = labels[source] || labels.unavailable;
-  $("irq-rate").textContent = formatNumber(report?.interrupt_hz, 1, " /s");
-  $("timeout-rate").textContent = formatNumber(report?.timeout_hz, 1, " /s");
+  const wakeRate = value => {
+    const prefix = value != null && report?.rate_clock === "receipt" ? "Estimated " : "";
+    return prefix + formatNumber(value, 1, " /s");
+  };
+  $("irq-rate").textContent = wakeRate(report?.interrupt_hz);
+  $("timeout-rate").textContent = wakeRate(report?.timeout_hz);
   const totals = $("wake-totals");
   totals.replaceChildren();
   addDefinition(totals, "Interrupt wakeups", report?.interrupt_wakeups);
@@ -191,7 +197,7 @@ function updateAcquisition(connected, health) {
   for (const [kind, ms] of Object.entries(health.expires_in_ms || {})) {
     acquisitionTimers.push(setTimeout(() => {
       if (kind === "acquisition_stats") {
-        Object.assign(current, {source: "stale", interrupt_hz: null, timeout_hz: null,
+        Object.assign(current, {source: "stale", rate_clock: null, interrupt_hz: null, timeout_hz: null,
           interrupt_wakeups: null, timeout_wakeups: null, level_rechecks: null,
           coalesced_notifications: null});
       } else if (kind === "rtos_stats") {

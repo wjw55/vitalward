@@ -71,6 +71,17 @@ const cases = {
     assert.equal($("timeout-rate").textContent, "50.0 /s");
     assert.equal($("wake-totals").values["Interrupt wakeups"], 600);
     assert.equal($("drop-totals").values.PPG, 0);
+    render(true, {source: "timeout", rate_clock: "receipt", interrupt_hz: 0, timeout_hz: 50});
+    assert.equal($("irq-rate").textContent, "Estimated 0.0 /s");
+    assert.equal($("timeout-rate").textContent, "Estimated 50.0 /s");
+    render(true, {source: "interrupt", rate_clock: "device", interrupt_hz: 100});
+    assert.equal($("irq-rate").textContent, "100.0 /s");
+    render(true, {source: "unreliable"});
+    assert.match($("wake-source").textContent, /rates unavailable/i);
+    assert.equal($("irq-rate").textContent, "--");
+    render(true, {source: "buffered"});
+    assert.match($("wake-source").textContent, /buffered/i);
+    assert.equal($("timeout-rate").textContent, "--");
     render(true, {source: "mixed"});
     assert.match($("wake-source").textContent, /interrupt and timeout/i);
     render(true, {source: "stale"});

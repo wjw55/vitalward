@@ -11,6 +11,9 @@ STALE_SECONDS = 12.0
 # for a single five-second period with at most 10% arrival jitter.
 REPORT_SECONDS = 5.0
 MAX_JITTER_SECONDS = 0.5
+# The legacy 100 Hz setup cannot reliably attribute a larger jump to
+# one report. Allow 10% headroom and retain the counters without a rate.
+LEGACY_MAX_WAKEUPS = 550
 COUNTERS = {
     "acquisition_stats": ("interrupt_wakeups", "timeout_wakeups",
                           "level_rechecks", "coalesced_notifications"),
@@ -33,9 +36,10 @@ class AcquisitionSnapshot:
     status_drops: int | None = None
     usb_drops: int | None = None
     reported_at: tuple[tuple[str, float], ...] = ()
+    rate_clock: str | None = None
 
     def dashboard_data(self, now: float) -> dict:
-        """Expire each group against its original receipt, even in a cached snapshot."""
+        """Use the original freshness deadline even in a cached snapshot."""
         data = asdict(self)
         remaining = {}
         for kind, received in data.pop("reported_at"):
@@ -46,7 +50,7 @@ class AcquisitionSnapshot:
             for key in COUNTERS[kind]:
                 data[key] = None
             if kind == "acquisition_stats":
-                data.update(source="stale", interrupt_hz=None, timeout_hz=None)
+                data.update(source="stale", interrupt_hz=None, timeout_hz=None, rate_clock=None)
         data["expires_in_ms"] = remaining
         return data
 
@@ -60,9 +64,32 @@ class AcquisitionHealth:
         self.drop_history = [] if recording else None
         self.observed_drops = {}
         self.report_us = None
+        self._min_offset_s: float | None = None
+        self._delay_s: float | None = None
+        self._buffered_groups: set[str] = set()
         self.source = "unavailable"
         self.rates = (None, None)
         self.rate_clock = None
+
+    def _update_delay(self, now: float, stamp: int | None) -> None:
+        # The two monotonic clocks have unrelated origins. The smallest
+        # observed offset is the least delayed path seen during this boot.
+        # Keep it across gaps and counter wraps, including while draining a
+        # backlog. A device clock restart or a new connection starts over.
+        if stamp is None:
+            self._delay_s = None
+            return
+        offset = now - stamp / 1_000_000
+        clock_restarted = self.report_us is not None and stamp < self.report_us
+        if self._min_offset_s is None or clock_restarted:
+            self._min_offset_s = offset
+        else:
+            self._min_offset_s = min(self._min_offset_s, offset)
+        self._delay_s = max(0.0, offset - self._min_offset_s)
+
+    @property
+    def buffered(self) -> bool:
+        return self._delay_s is not None and self._delay_s > MAX_JITTER_SECONDS
 
     def _record_drops(self, kind, now, values, previous):
         if self.drop_history is None:
@@ -102,9 +129,16 @@ class AcquisitionHealth:
         previous = self.latest.get(kind)
         self.latest[kind] = now, values
         if kind != "acquisition_stats":
+            # USB and RTOS diagnostics follow the wakeup report in each batch.
+            # Do not reveal a delayed total when the next wakeup catches up.
+            if self.buffered:
+                self._buffered_groups.add(kind)
+            else:
+                self._buffered_groups.discard(kind)
             self._record_drops(kind, now, values, previous)
             return
 
+        self._update_delay(now, stamp)
         prior_stamp, self.report_us = self.report_us, stamp
         self.source = "baseline"
         self.rates = (None, None)
@@ -131,32 +165,51 @@ class AcquisitionHealth:
             if self.rate_clock:
                 irq = values["interrupt_wakeups"] - old["interrupt_wakeups"]
                 timeout = values["timeout_wakeups"] - old["timeout_wakeups"]
-                self.rates = (irq / elapsed, timeout / elapsed)
-                if irq and timeout:
-                    self.source = "mixed"
-                elif irq:
-                    self.source = "interrupt"
-                elif timeout:
-                    self.source = "timeout"
+                if self.rate_clock == "receipt" and irq + timeout > LEGACY_MAX_WAKEUPS:
+                    self.rate_clock = None
+                    self.source = "unreliable"
                 else:
-                    self.source = "no_wakeups"
+                    self.rates = (irq / elapsed, timeout / elapsed)
+                    if irq and timeout:
+                        self.source = "mixed"
+                    elif irq:
+                        self.source = "interrupt"
+                    elif timeout:
+                        self.source = "timeout"
+                    else:
+                        self.source = "no_wakeups"
 
         if self.history is not None:
             self.history.append({
                 "elapsed_s": round(now, 3), **values, "source": self.source,
                 "report_us": stamp, "rate_clock": self.rate_clock,
+                "estimated_delay_s": round(self._delay_s, 3) if self._delay_s is not None else None,
+                "buffered": self.buffered if stamp is not None else None,
                 "interrupt_hz": self.rates[0], "timeout_hz": self.rates[1],
             })
 
     def snapshot(self, now: float) -> AcquisitionSnapshot:
-        fresh = {kind: values for kind, (when, values) in self.latest.items()
-                 if 0 <= now - when < STALE_SECONDS}
-        fields = {k: v for values in fresh.values() for k, v in values.items()}
-        fields["reported_at"] = tuple((kind, self.latest[kind][0]) for kind in fresh)
-        if "acquisition_stats" not in fresh:
+        if self.buffered:
+            # Keep historical observations in the trial, never as live rates.
+            measured_at = self.latest["acquisition_stats"][0] - self._delay_s
+            if not 0 <= now - measured_at < STALE_SECONDS:
+                return AcquisitionSnapshot("stale")
+            return AcquisitionSnapshot(
+                "buffered", reported_at=(("acquisition_stats", measured_at),)
+            )
+        times = {}
+        fields = {}
+        for kind, (received, values) in self.latest.items():
+            when = received - (self._delay_s or 0.0) if kind == "acquisition_stats" else received
+            if kind in self._buffered_groups or not 0 <= now - when < STALE_SECONDS:
+                continue
+            times[kind] = when
+            fields.update(values)
+        fields["reported_at"] = tuple(times.items())
+        if "acquisition_stats" not in times:
             source = "stale" if "acquisition_stats" in self.latest else "unavailable"
             return AcquisitionSnapshot(source, **fields)
-        return AcquisitionSnapshot(self.source, *self.rates, **fields)
+        return AcquisitionSnapshot(self.source, *self.rates, rate_clock=self.rate_clock, **fields)
 
     def metadata(self, end_s: float | None = None) -> dict:
         # Latest values are cumulative device counters, not per-trial totals.
@@ -175,4 +228,9 @@ class AcquisitionHealth:
             result["firmware_report_age_s"][kind] = (
                 round(end_s - report[0], 3) if report and end_s is not None else None
             )
+        wake = self.latest.get("acquisition_stats")
+        result["firmware_estimated_acquisition_age_s"] = (
+            round(end_s - wake[0] + self._delay_s, 3)
+            if wake and end_s is not None and self._delay_s is not None else None
+        )
         return result

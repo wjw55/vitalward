@@ -56,7 +56,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .acquisition span { font-size: 13px; color: var(--muted); }
 .acquisition strong { display: block; margin-top: 3px; font-variant-numeric: tabular-nums; }
 .acquisition[data-source="interrupt"] #wake-source { color: var(--teal); }
-.acquisition:is([data-source="mixed"], [data-source="timeout"], [data-source="stale"], [data-source="reset"], [data-source="no_wakeups"]) #wake-source { color: var(--amber); }
+.acquisition:is([data-source="mixed"], [data-source="timeout"], [data-source="stale"], [data-source="buffered"], [data-source="unreliable"], [data-source="reset"], [data-source="no_wakeups"]) #wake-source { color: var(--amber); }
 @media (max-width: 750px) {
   .acquisition { grid-template-columns: 1fr 1fr; }
   .acquisition div:first-child { grid-column: 1 / -1; }
