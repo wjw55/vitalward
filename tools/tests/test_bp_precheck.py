@@ -10,6 +10,7 @@ import unittest
 from collections import deque
 from concurrent.futures import Future
 from contextlib import ExitStack, redirect_stdout, redirect_stderr
+from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -339,7 +340,15 @@ class CollectorLifecycleTests(unittest.TestCase):
         def perform(ser,settings,timeout):
             if precheck is not None:raise precheck
             result=runner(ser,settings,timeout,clock=clock,output=lambda *a,**k:None,evaluator=passing)
+            collector.update_firmware_diagnostics(result.diagnostics, ("acquisition_stats", {
+                "interrupt_wakeups": 999, "timeout_wakeups": 0,
+                "level_rechecks": 0, "coalesced_notifications": 0,
+            }))
             boundary.append(len(source.read))
+            source.lines = chain([
+                "# acquisition_stats interrupt_wakeups=999 timeout_wakeups=25 "
+                "level_rechecks=1 coalesced_notifications=0",
+            ], source.lines)
             if read_failure:
                 source.readline=lambda: (_ for _ in ()).throw(read_failure)
             return result
@@ -372,6 +381,10 @@ class CollectorLifecycleTests(unittest.TestCase):
                 self.assertEqual(list(imu.columns),['imu_seq','timestamp_ms','x_raw','y_raw','z_raw'])
                 self.assertGreater(len(frame),5);self.assertGreater(len(imu),5)
                 self.assertEqual(metadata['duration_seconds'],.15);self.assertIn('precheck',metadata)
+                report, = metadata["firmware_acquisition_updates"]
+                self.assertEqual(report["source"], "baseline")
+                self.assertAlmostEqual(report["elapsed_s"], .005)
+                self.assertEqual(metadata["firmware_latest_acquisition_stats"]["timeout_wakeups"], 25)
                 before=[collector.parse_ppg_row(line) for line in source.read[:boundary[0]]]
                 old_ids={r[0] for r in before if r is not None}
                 self.assertTrue(old_ids.isdisjoint(set(frame.sample_seq)))

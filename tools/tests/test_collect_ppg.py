@@ -333,6 +333,35 @@ class MetadataTests(unittest.TestCase):
         self.assertIsNone(metadata["cuff_reading_time_s"])
         self.assertEqual(metadata["notes"], "Stable PPG-only check")
 
+    def test_trial_metadata_keeps_wakeup_timeline_and_device_drop_counters(self):
+        diagnostics = create_firmware_diagnostics()
+        for elapsed, line in [
+            (1.5, "# acquisition_stats interrupt_wakeups=900 timeout_wakeups=50 "
+                  "level_rechecks=1 coalesced_notifications=3"),
+            (6.5, "# acquisition_stats interrupt_wakeups=900 timeout_wakeups=300 "
+                  "level_rechecks=2 coalesced_notifications=3"),
+            (6.6, "# rtos_stats ppg_drops=0 imu_drops=1 status_drops=0"),
+            (6.7, "# transport_stats usb_ready=1 usb_drops=2"),
+            (7.0, "# acquisition_stats interrupt_wakeups=0"),
+        ]:
+            update_firmware_diagnostics(diagnostics, parse_firmware_status_line(line), elapsed_s=elapsed)
+        metadata = build_metadata(
+            make_args(), make_summary(), datetime.now(timezone.utc), interrupted=True,
+            ignored_lines=0, zoom_start_s=0.0, zoom_end_s=7.0, firmware_diagnostics=diagnostics,
+        )
+        saved = json.loads(json.dumps(metadata))
+        self.assertEqual(saved["firmware_latest_acquisition_stats"], {
+            "interrupt_wakeups": 900, "timeout_wakeups": 300,
+            "level_rechecks": 2, "coalesced_notifications": 3,
+        })
+        self.assertEqual(saved["firmware_latest_rtos_stats"]["imu_drops"], 1)
+        self.assertEqual(saved["firmware_latest_transport_stats"]["usb_drops"], 2)
+        first, last = saved["firmware_acquisition_updates"]
+        self.assertIsNone(first["interrupt_hz"])
+        self.assertEqual(last["elapsed_s"], 6.5)
+        self.assertEqual(last["source"], "timeout")
+        self.assertEqual(last["timeout_hz"], 50)
+
     def test_metadata_records_ble_transport_without_changing_signal_fields(self):
         diagnostics = create_firmware_diagnostics()
         update_firmware_diagnostics(
@@ -1249,6 +1278,8 @@ class RequiredStreamTimeoutTests(unittest.TestCase):
         metadata = json.loads((Path(self.temp.name) / 'TEST_silent_one_metadata.json').read_text())
         self.assertTrue(metadata['interrupted'])
         self.assertEqual(metadata['sample_count'], 0)
+        self.assertIsNone(metadata["firmware_latest_acquisition_stats"])
+        self.assertEqual(metadata["firmware_acquisition_updates"], [])
         self.assertEqual(metadata['imu_sample_count'], 0)
         self.assertIn('Required sensor stream absent: ppg, imu', output.getvalue())
 

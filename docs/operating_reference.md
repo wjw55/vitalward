@@ -58,6 +58,7 @@ is active low and open drain. Check the breakout's pull-up and idle voltage
 for 3.3 V logic. The ESP32 input also enables its internal pull-up.
 
 At the bench, capture the raw `# acquisition_stats` comments every five seconds.
+The [acquisition monitor](#acquisition-monitor) also shows changes between reports.
 Compare changes in the cumulative counters over several intervals.
 
 - With INT connected, verify falling edges on D0 and `interrupt_wakeups` rising
@@ -165,6 +166,35 @@ Collect over BLE by closing any other BLE client and running:
 ```
 
 Omit `--ble-device` only when exactly one `PPG-LOGGER-*` device is nearby. The collector stops and saves an incomplete attempt if BLE disconnects. The BP viewer reconnects, hides stale BP, and rebuilds its clean buffer from post-reconnection samples. Existing serial commands remain unchanged. See [BLE transport and validation](ble_transport.md) for UUIDs, behavior, and the hardware test sequence.
+
+## Acquisition monitor
+
+The browser dashboard shows interrupt and timeout wakeups per second above
+**Technical health and model details**. Expand that section for cumulative
+wakeups, level rechecks, coalesced notifications, dropped PPG, IMU, status and
+USB records, plus the existing sensor and BLE diagnostics. A timeout-only
+interval means no interrupt wakeups were observed during that interval. Mixed
+means both counters advanced. Neither a sample rate nor an interrupt count
+alone verifies the wiring. Physical validation is still pending.
+
+The first complete report establishes a baseline. Rates use counter differences
+and elapsed PC receipt time, so transport buffering can affect them. A counter
+decrease, reconnect, gap over 12 seconds or burst under one second requires a
+fresh baseline. Reports older than 12 seconds go stale. Missing values display
+as `--`. Wakeups count task activations, not sensor samples or GPIO edges.
+
+The dashboard remains display-only. For recording, run `tools/collect_ppg.py`.
+Each trial's metadata JSON includes the following fields.
+
+- `firmware_acquisition_updates` with recording-relative `elapsed_s`, the four
+  device counters, `source`, `interrupt_hz` and `timeout_hz` per complete report.
+  Precheck observations are excluded. Rates are null without a usable interval.
+- `firmware_latest_acquisition_stats`, `firmware_latest_rtos_stats` and
+  `firmware_latest_transport_stats` with the last observed wakeup, pipeline drop
+  and USB drop counters. These are cumulative device totals. A short trial or
+  older firmware can yield null counters and an empty timeline.
+
+The monitor does not change the sample CSVs, motion gates or BP estimates.
 
 ## Optional BP Signal Readiness Check
 

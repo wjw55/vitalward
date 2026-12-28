@@ -147,6 +147,38 @@ function drawHistory(history) {
   drawPoints("sbp", "#1e5ba8"); drawPoints("dbp", "#087f78");
 }
 
+function renderAcquisition(connected, health) {
+  const labels = {
+    offline: "Waiting for connection",
+    unavailable: "No acquisition report available",
+    baseline: "Waiting for the next report",
+    reset: "Counters restarted · waiting for the next report",
+    stale: "Acquisition reports are stale",
+    interrupt: "Interrupt wakeups only",
+    mixed: "Interrupt and timeout wakeups",
+    timeout: "Timeout only · no interrupt activity detected",
+    no_wakeups: "No new interrupt or timeout wakeups",
+  };
+  const report = connected ? health : null;
+  const source = connected ? (report?.source || "unavailable") : "offline";
+  $("acquisition").dataset.source = source;
+  $("wake-source").textContent = labels[source] || labels.unavailable;
+  $("irq-rate").textContent = formatNumber(report?.interrupt_hz, 1, " /s");
+  $("timeout-rate").textContent = formatNumber(report?.timeout_hz, 1, " /s");
+  const totals = $("wake-totals");
+  totals.replaceChildren();
+  addDefinition(totals, "Interrupt wakeups", report?.interrupt_wakeups);
+  addDefinition(totals, "Timeout wakeups", report?.timeout_wakeups);
+  addDefinition(totals, "Level rechecks", report?.level_rechecks);
+  addDefinition(totals, "Coalesced notifications", report?.coalesced_notifications);
+  const drops = $("drop-totals");
+  drops.replaceChildren();
+  addDefinition(drops, "PPG", report?.ppg_drops);
+  addDefinition(drops, "IMU", report?.imu_drops);
+  addDefinition(drops, "Status", report?.status_drops);
+  addDefinition(drops, "USB", report?.usb_drops);
+}
+
 function renderTechnical(state, snapshot) {
   const session = $("session-details"); session.replaceChildren();
   addDefinition(session, "Participant", state.session.participant_id); addDefinition(session, "Transport", state.session.transport); addDefinition(session, "Device", snapshot?.device || state.session.device); addDefinition(session, "Model", snapshot?.model_eligibility); addDefinition(session, "Calibration", state.session.calibration_sbp ? `${state.session.calibration_sbp}/${state.session.calibration_dbp} mmHg` : "--"); addDefinition(session, "Policy", state.session.fast_window ? "Experimental 30 s" : "Standard 85 s");
@@ -174,13 +206,18 @@ function render(state) {
   $("quality-state").textContent = snapshot?.current_status || "Waiting"; $("accepted-windows").textContent = snapshot ? `${snapshot.accepted_windows} / ${snapshot.total_windows}` : "--"; $("clean-coverage").textContent = snapshot ? `${snapshot.clean_coverage_s.toFixed(1)} s` : "--"; $("pulse-rate").textContent = snapshot?.pulse_rate_bpm != null ? `${snapshot.pulse_rate_bpm.toFixed(1)} BPM` : "-- BPM";
 
   const intensity = (snapshot?.intensity || "Unknown").toLowerCase(); const moving = snapshot?.motion?.toLowerCase() === "moving" || !["unknown", "still", "low"].includes(intensity); const severe = ["high", "severe"].includes(intensity); $("motion-state").textContent = snapshot?.motion || "Waiting"; $("motion-intensity").textContent = `${snapshot?.intensity || "Unknown"} intensity`; $("motion-value").textContent = snapshot?.intensity_g != null ? `Activity ${snapshot.intensity_g.toFixed(3)} g` : "Activity unavailable"; $("motion-icon").textContent = moving ? "≈" : "○"; $("motion-guidance").textContent = moving ? "No new BP estimate is accepted during movement." : "Remain still while a clean measurement window is collected."; document.querySelector(".motion-card").className = `panel motion-card ${severe ? "severe" : moving ? "moving" : "still"}`;
+  renderAcquisition(connection === "connected", snapshot?.acquisition);
   drawWaveform(snapshot); drawHistory(state.history || []); renderTechnical(state, snapshot);
 }
 
 function startEvents() {
   if (eventSource) eventSource.close(); eventSource = new EventSource("/api/events");
   eventSource.addEventListener("state", (event) => render(JSON.parse(event.data)));
-  eventSource.onerror = () => { $("connection-detail").textContent = "Dashboard event stream reconnecting…"; };
+  eventSource.onerror = () => {
+    lastState = null;
+    renderAcquisition(false);
+    $("connection-detail").textContent = "Dashboard event stream reconnecting…";
+  };
 }
 
 $("transport").addEventListener("change", refreshDevices); $("scan").addEventListener("click", refreshDevices); $("find-models").addEventListener("click", refreshModels); $("model").addEventListener("change", () => { $("model-path").value = $("model").value; }); document.querySelectorAll('input[name="mode"]').forEach((input) => input.addEventListener("change", updateMode)); $("connect").addEventListener("click", connect); $("stop").addEventListener("click", stop); $("reset-history").addEventListener("click", async () => { try { await jsonRequest("/api/history/reset", {method: "POST"}); } catch (error) { showMessage(error.message); } }); window.addEventListener("resize", () => { if (lastState) render(lastState); });

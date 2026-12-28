@@ -52,6 +52,35 @@ function checkSize(resize, canvas, height, ratio) {
 }
 
 const cases = {
+  acquisition() {
+    const html = fs.readFileSync(path.join(assets, "index.html"), "utf8");
+    const elements = {};
+    const $ = id => {
+      assert.ok(html.includes('id="' + id + '"'), id);
+      return elements[id] ||= {dataset: {}, replaceChildren() { this.values = {}; }};
+    };
+    const functions = source.match(/^function formatNumber.*$/m)[0] + "\n" +
+      source.match(/^function renderAcquisition\(.*?^\}/ms)[0];
+    const render = vm.runInNewContext(functions + "\nrenderAcquisition", {
+      $, addDefinition(list, label, value) { list.values[label] = value; },
+    });
+    render(true, {source: "timeout", interrupt_hz: 0, timeout_hz: 50,
+      interrupt_wakeups: 600, ppg_drops: 0});
+    assert.match($("wake-source").textContent, /no interrupt activity/i);
+    assert.equal($("irq-rate").textContent, "0.0 /s");
+    assert.equal($("timeout-rate").textContent, "50.0 /s");
+    assert.equal($("wake-totals").values["Interrupt wakeups"], 600);
+    assert.equal($("drop-totals").values.PPG, 0);
+    render(true, {source: "mixed"});
+    assert.match($("wake-source").textContent, /interrupt and timeout/i);
+    render(true, {source: "stale"});
+    assert.equal($("irq-rate").textContent, "--");
+    render(false, {source: "interrupt", interrupt_hz: 100});
+    assert.equal($("acquisition").dataset.source, "offline");
+    assert.equal($("irq-rate").textContent, "--");
+    render(true, null);
+    assert.equal($("acquisition").dataset.source, "unavailable");
+  },
   repeated() {
     for (const ratio of [1, 1.25, 1.5, 2, 3]) {
       for (const height of [220, 250]) {
