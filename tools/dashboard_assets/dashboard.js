@@ -179,6 +179,31 @@ function renderAcquisition(connected, health) {
   addDefinition(drops, "USB", report?.usb_drops);
 }
 
+// Expire each report independently if the event stream stalls without closing.
+// A resize or duplicate SSE heartbeat must not renew the last observation.
+let acquisitionTimers = [];
+function updateAcquisition(connected, health) {
+  acquisitionTimers.forEach(clearTimeout);
+  acquisitionTimers = [];
+  renderAcquisition(connected, health);
+  if (!connected || !health) return;
+  const current = {...health};
+  for (const [kind, ms] of Object.entries(health.expires_in_ms || {})) {
+    acquisitionTimers.push(setTimeout(() => {
+      if (kind === "acquisition_stats") {
+        Object.assign(current, {source: "stale", interrupt_hz: null, timeout_hz: null,
+          interrupt_wakeups: null, timeout_wakeups: null, level_rechecks: null,
+          coalesced_notifications: null});
+      } else if (kind === "rtos_stats") {
+        Object.assign(current, {ppg_drops: null, imu_drops: null, status_drops: null});
+      } else if (kind === "transport_stats") {
+        current.usb_drops = null;
+      }
+      renderAcquisition(true, current);
+    }, ms));
+  }
+}
+
 function renderTechnical(state, snapshot) {
   const session = $("session-details"); session.replaceChildren();
   addDefinition(session, "Participant", state.session.participant_id); addDefinition(session, "Transport", state.session.transport); addDefinition(session, "Device", snapshot?.device || state.session.device); addDefinition(session, "Model", snapshot?.model_eligibility); addDefinition(session, "Calibration", state.session.calibration_sbp ? `${state.session.calibration_sbp}/${state.session.calibration_dbp} mmHg` : "--"); addDefinition(session, "Policy", state.session.fast_window ? "Experimental 30 s" : "Standard 85 s");
@@ -188,6 +213,7 @@ function renderTechnical(state, snapshot) {
 }
 
 function render(state) {
+  const freshRevision = !lastState || state.revision !== lastState.revision;
   lastState = state; const snapshot = state.snapshot; const connection = state.connection_state;
   $("connection-dot").className = `status-dot ${connection}`; $("connection-title").textContent = connection === "connected" ? "Receiving sensor data" : connection === "connecting" ? "Connecting" : connection === "reconnecting" ? "Wearable disconnected" : connection === "error" ? "Connection error" : "Not connected";
   $("connection-detail").textContent = state.error || snapshot?.connection || state.session.device || "Choose a device below"; connectionControls(["connecting", "connected", "reconnecting"].includes(connection));
@@ -206,7 +232,7 @@ function render(state) {
   $("quality-state").textContent = snapshot?.current_status || "Waiting"; $("accepted-windows").textContent = snapshot ? `${snapshot.accepted_windows} / ${snapshot.total_windows}` : "--"; $("clean-coverage").textContent = snapshot ? `${snapshot.clean_coverage_s.toFixed(1)} s` : "--"; $("pulse-rate").textContent = snapshot?.pulse_rate_bpm != null ? `${snapshot.pulse_rate_bpm.toFixed(1)} BPM` : "-- BPM";
 
   const intensity = (snapshot?.intensity || "Unknown").toLowerCase(); const moving = snapshot?.motion?.toLowerCase() === "moving" || !["unknown", "still", "low"].includes(intensity); const severe = ["high", "severe"].includes(intensity); $("motion-state").textContent = snapshot?.motion || "Waiting"; $("motion-intensity").textContent = `${snapshot?.intensity || "Unknown"} intensity`; $("motion-value").textContent = snapshot?.intensity_g != null ? `Activity ${snapshot.intensity_g.toFixed(3)} g` : "Activity unavailable"; $("motion-icon").textContent = moving ? "≈" : "○"; $("motion-guidance").textContent = moving ? "No new BP estimate is accepted during movement." : "Remain still while a clean measurement window is collected."; document.querySelector(".motion-card").className = `panel motion-card ${severe ? "severe" : moving ? "moving" : "still"}`;
-  renderAcquisition(connection === "connected", snapshot?.acquisition);
+  if (freshRevision) updateAcquisition(connection === "connected", snapshot?.acquisition);
   drawWaveform(snapshot); drawHistory(state.history || []); renderTechnical(state, snapshot);
 }
 
@@ -215,11 +241,14 @@ function startEvents() {
   eventSource.addEventListener("state", (event) => render(JSON.parse(event.data)));
   eventSource.onerror = () => {
     lastState = null;
-    renderAcquisition(false);
+    updateAcquisition(false);
     $("connection-detail").textContent = "Dashboard event stream reconnecting…";
   };
 }
 
 $("transport").addEventListener("change", refreshDevices); $("scan").addEventListener("click", refreshDevices); $("find-models").addEventListener("click", refreshModels); $("model").addEventListener("change", () => { $("model-path").value = $("model").value; }); document.querySelectorAll('input[name="mode"]').forEach((input) => input.addEventListener("change", updateMode)); $("connect").addEventListener("click", connect); $("stop").addEventListener("click", stop); $("reset-history").addEventListener("click", async () => { try { await jsonRequest("/api/history/reset", {method: "POST"}); } catch (error) { showMessage(error.message); } }); window.addEventListener("resize", () => { if (lastState) render(lastState); });
 
-updateMode(); refreshDevices(); refreshModels(); startEvents(); fetch("/api/state").then((response) => response.json()).then(render).catch(() => {});
+updateMode(); refreshDevices(); refreshModels(); startEvents();
+fetch("/api/state").then((response) => response.json()).then(state => {
+  if (!lastState) render(state);
+}).catch(() => {});

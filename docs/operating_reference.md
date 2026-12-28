@@ -177,22 +177,41 @@ interval means no interrupt wakeups were observed during that interval. Mixed
 means both counters advanced. Neither a sample rate nor an interrupt count
 alone verifies the wiring. Physical validation is still pending.
 
-The first complete report establishes a baseline. Rates use counter differences
-and elapsed PC receipt time, so transport buffering can affect them. A counter
-decrease, reconnect, gap over 12 seconds or burst under one second requires a
-fresh baseline. Reports older than 12 seconds go stale. Missing values display
-as `--`. Wakeups count task activations, not sensor samples or GPIO edges.
+The first complete report establishes a baseline. The firmware appends
+`report_us` to `# acquisition_stats` when it captures the counters. Rates use
+elapsed device time between reports (5–12 seconds), so a burst of buffered
+messages cannot shorten that interval. For older firmware without timestamps,
+the monitor estimates rates only when reports arrive 4.5–5.5 seconds apart.
+This allows 10% jitter around the five-second period. Larger delays or missed
+reports can still affect estimates from older devices.
+
+A counter decrease, clock restart or reconnect starts a new baseline. The
+monitor withholds rates for unreliable intervals. Wakeup, RTOS and USB reports
+expire independently 12 seconds after receipt, even if dashboard updates stop.
+Missing values display as `--`. Wakeups count task activations, not samples or
+GPIO edges.
 
 The dashboard remains display-only. For recording, run `tools/collect_ppg.py`.
 Each trial's metadata JSON includes the following fields.
 
 - `firmware_acquisition_updates` with recording-relative `elapsed_s`, the four
   device counters, `source`, `interrupt_hz` and `timeout_hz` per complete report.
-  Precheck observations are excluded. Rates are null without a usable interval.
+  `report_us` records the device timestamp when present. `rate_clock` identifies
+  device or receipt timing. Precheck observations are excluded. Rates and
+  `rate_clock` are null without a usable interval.
 - `firmware_latest_acquisition_stats`, `firmware_latest_rtos_stats` and
   `firmware_latest_transport_stats` with the last observed wakeup, pipeline drop
   and USB drop counters. These are cumulative device totals. A short trial or
   older firmware can yield null counters and an empty timeline.
+- `firmware_report_age_s` gives the age of each latest report when recording
+  ended. A null age means no current baseline was available.
+- `firmware_drop_updates` retains timed RTOS and USB counters across restarts.
+  Each entry includes the interval delta or a null delta and an
+  `unknown_interval` reason (baseline, counter reset or gap).
+- `firmware_observed_drops` sums only comparable intervals for each counter.
+  Initial device totals and unknown intervals are excluded. Null means no
+  comparable observations. Zero means no increases during the observed
+  intervals. Neither value guarantees lossless recording.
 
 The monitor does not change the sample CSVs, motion gates or BP estimates.
 

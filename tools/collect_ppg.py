@@ -1391,6 +1391,7 @@ def build_metadata(
     imu_csv_path: Path | None = None,
     live_hr_csv_path: Path | None = None,
     live_hr_records: list[dict] | None = None,
+    recording_elapsed_s: float | None = None,
 ) -> dict:
     firmware_diagnostics = firmware_diagnostics or create_firmware_diagnostics()
     imu_summary = imu_summary or {
@@ -1544,7 +1545,7 @@ def build_metadata(
     }
 
     metadata.update(firmware_metadata)
-    metadata.update(firmware_diagnostics["acquisition"].metadata())
+    metadata.update(firmware_diagnostics["acquisition"].metadata(recording_elapsed_s))
     metadata["firmware_latest_stats"] = firmware_diagnostics["latest_stats"] or None
     metadata["imu_firmware_latest_stats"] = firmware_diagnostics["latest_imu_stats"] or None
     metadata["firmware_latest_ble_stats"] = firmware_diagnostics["latest_ble_stats"] or None
@@ -1900,6 +1901,9 @@ def main() -> int:
         )
         return 1
 
+    # Freeze ages before generating plots or waiting for cuff entry.
+    recording_elapsed_s = (time.monotonic() - recording_start_monotonic
+                           if "recording_start_monotonic" in locals() else None)
     transport_metadata = source.metadata
     args.transport_device_name = transport_metadata.device_name
     args.transport_device_address = transport_metadata.device_address
@@ -1963,6 +1967,7 @@ def main() -> int:
         imu_csv_path,
         live_hr_csv_path if live_viewer is not None else None,
         live_hr_records,
+        recording_elapsed_s=recording_elapsed_s,
     )
     if precheck_outcome is not None:
         metadata["precheck"] = precheck_outcome.metadata

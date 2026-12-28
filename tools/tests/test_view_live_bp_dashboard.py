@@ -131,9 +131,11 @@ class DashboardDiscoveryTests(unittest.TestCase):
 class DashboardControllerTests(unittest.TestCase):
     def test_acquisition_rates_use_recent_deltas_and_reconnect_starts_over(self):
         engine = LiveBPPresentationEngine(ViewerContext("P001", 116, 72, {}), 0.0)
-        controller = DashboardSessionController()
+        clock = [0.0]
+        controller = DashboardSessionController(clock=lambda: clock[0])
 
         def read(now, irq=None, timeout=None):
+            clock[0] = now
             if irq is not None:
                 engine.ingest(
                     f"# acquisition_stats interrupt_wakeups={irq} timeout_wakeups={timeout} "
@@ -165,6 +167,53 @@ class DashboardControllerTests(unittest.TestCase):
         self.assertEqual(read(46)["source"], "unavailable")
         engine.set_connected(True)
         self.assertEqual(read(50, 2901, 0)["source"], "baseline")
+
+    def test_delayed_arrival_uses_device_clock_or_withholds_legacy_rates(self):
+        for timestamped in (False, True):
+            engine = LiveBPPresentationEngine(ViewerContext("P001", 116, 72, {}), 0)
+            for received, n in ((8.9, 1), (10.0, 2)):
+                engine.ingest(
+                    f"# acquisition_stats interrupt_wakeups={500*n} timeout_wakeups={2*n} "
+                    "level_rechecks=0 coalesced_notifications=0"
+                    + (f" report_us={5_000_000*n}" if timestamped else ""), received,
+                )
+            health = engine.snapshot(10, "BLE", transport="ble", baud=115200).acquisition
+            self.assertEqual(health.interrupt_wakeups, 1000)
+            self.assertEqual(health.interrupt_hz, 100 if timestamped else None)
+            self.assertEqual(health.timeout_hz, 0.4 if timestamped else None)
+
+    def test_stalled_worker_expires_cached_groups_without_changing_bp(self):
+        engine = LiveBPPresentationEngine(ViewerContext("P001", 116, 72, {}), 0)
+        for t in (5, 10):
+            engine.ingest(f"# acquisition_stats interrupt_wakeups={100*t} timeout_wakeups=0 "
+                          "level_rechecks=0 coalesced_notifications=0", t)
+        engine.ingest("# rtos_stats ppg_drops=3 imu_drops=1 status_drops=0", 12)
+        engine.ingest("# transport_stats usb_drops=2", 13)
+        now = 14
+        controller = DashboardSessionController(clock=lambda: now)
+        cached = engine.snapshot(now, "COM9", transport="serial", baud=115200)
+        controller._publish("snapshot", replace(cached, mode="current", sbp=120, dbp=78))
+        first = controller.state()
+        health = first["snapshot"]["acquisition"]
+        self.assertEqual(health["interrupt_hz"], 100)
+        self.assertEqual(health["expires_in_ms"]["acquisition_stats"], 8000)
+        now = 22
+        state = controller.wait_for_change(first["revision"], timeout=0)
+        health = state["snapshot"]["acquisition"]
+        self.assertEqual(health["source"], "stale")
+        self.assertIsNone(health["interrupt_hz"])
+        self.assertIsNone(health["interrupt_wakeups"])
+        self.assertEqual(health["ppg_drops"], 3)
+        now = 24
+        health = controller.state()["snapshot"]["acquisition"]
+        self.assertIsNone(health["ppg_drops"])
+        self.assertEqual(health["usb_drops"], 2)
+        now = 30
+        final = controller.state()["snapshot"]
+        self.assertIsNone(final["acquisition"]["usb_drops"])
+        original = first["snapshot"]
+        for key in original.keys() - {"acquisition"}:
+            self.assertEqual(final[key], original[key], key)
 
     def test_incomplete_and_invalid_counters_cannot_refresh_health_or_change_bp(self):
         engine = LiveBPPresentationEngine(ViewerContext("P001", 116, 72, {}), 0.0)
